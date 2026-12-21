@@ -12,7 +12,8 @@ OpenCode loads OCM as a server plugin. Use one entry in `opencode.json` or `open
         "enabled": true,
         "subagents": true,
         "shellFirst": true,
-        "recall": true
+        "recall": true,
+        "noteProjection": "eager"
       }
     }
   ]
@@ -23,6 +24,7 @@ OpenCode loads OCM as a server plugin. Use one entry in `opencode.json` or `open
 - `subagents: false` limits context editing to root sessions. Tool transforms apply to the whole OpenCode location, including children.
 - `shellFirst: false` skips tool removal and shell guidance. This cannot re-enable plugins disabled by your config.
 - `recall: false` disables the cross-session helper and its permission handling. The current session's local archive still works.
+- `noteProjection`: `"eager"` (default), `"defer"` or `"journal"`. Use a build containing this option; older releases ignore it. [Placement and trade-offs](memory.md#note-projection).
 
 Use a local shell that shares the server's state directory. Avoid running multiple context editors or two servers on the same session. Remove any older loose `ocm.js` and `shell-first.js` plugins before switching. OCM uses the existing version 1 memory files; no database migration is needed.
 

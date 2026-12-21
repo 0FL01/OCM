@@ -10,7 +10,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { join } from "node:path"
 import { archivable, archiveRecord, ColdArchive } from "./ocm-archive.js"
 
@@ -399,6 +399,90 @@ export function groupsFor(messages, rows, { parentID, children = new Map(), acce
   return groups
 }
 
+const MARK = "[OCM working memory, model-authored historical notes; not a new user request]\n"
+const noteMessage = (notes) => ({ role: "user", content: [{ type: "text", text: MARK + notes }] })
+const MAX_EVENTS = 8
+const HISTORY_BYTES = 8192
+
+// Positions refer to the note-free, metered request, not durable row counts.
+// A single digest covers every earlier boundary. Never guess positions after a
+// change in lowering, or find synthetic messages by matching quoted text.
+function fingerprint(base, end) {
+  const hash = createHash("sha256")
+  for (let i = 0; i < end; i++) hash.update(JSON.stringify(base[i])).update("\n")
+  return hash.digest("hex")
+}
+
+// Snapshots are strict prefixes of the latest note. Store only UTF-16 slice
+// offsets, so replacement/clear cannot resurrect text from a prior revision.
+function historyBytes(events, notes) {
+  return events.reduce((n, e) => n + bytes(MARK) + bytes(notes.slice(0, e.length)), 0)
+}
+
+function matchesProjection(p, notes, base) {
+  if (!Array.isArray(p.events) || p.events.length > MAX_EVENTS) return false
+  let at = 0,
+    length = 0
+  for (const e of p.events) {
+    if (!plain(e) || !Number.isInteger(e.at) || e.at < at || e.at > base.length) return false
+    if (!Number.isInteger(e.length) || e.length <= length || e.length > notes.length) return false
+    if (base[e.at]?.role === "tool" || !notes.slice(0, e.length).trim()) return false
+    at = e.at
+    length = e.length
+  }
+  if (!notes.trim()) return !length && !p.prefix
+  if (p.mode === "journal") {
+    if (length !== notes.length || historyBytes(p.events.slice(0, -1), notes) > HISTORY_BYTES) return false
+  } else {
+    if (length || !Number.isInteger(p.end) || p.end < 0 || p.end > base.length) return false
+    at = p.end
+  }
+  return fingerprint(base, at) === p.prefix
+}
+
+// Absence of projection metadata means stock placement (also for legacy
+// sessions and completed checkpoints). A candidate owns its own metadata:
+// only normal pending confirmation can commit an exclusion or a new snapshot.
+function projectPrimary(mode, state, current, messages, groups, meter) {
+  const good = state.good
+  const eager = () => meter(project(messages, groups, current))
+  const p = good.projection
+  if (!p) return eager()
+  if (mode === "eager" || mode !== p.mode || good.exclude.length) {
+    delete good.projection
+    return eager()
+  }
+  const base = meter(messages)
+  if (!matchesProjection(p, good.notes, base)) {
+    delete good.projection
+    return eager()
+  }
+  // Rejecting a pending exclusion must not undo an independent change in lowering.
+  if (current.exclude.length) return eager()
+  if (current !== good) {
+    const events = []
+    const notes = current.notes
+    const next = { mode, events }
+    if (notes.trim()) {
+      next.prefix = fingerprint(base, base.length)
+      if (mode === "defer") next.end = base.length
+      else {
+        if (
+          notes.startsWith(good.notes) &&
+          p.events.length < MAX_EVENTS &&
+          historyBytes(p.events, notes) <= HISTORY_BYTES
+        )
+          events.push(...p.events)
+        events.push({ at: base.length, length: notes.length })
+      }
+    }
+    current.projection = next
+  }
+  for (const { at, length } of current.projection.events.slice().reverse())
+    base.splice(at, 0, noteMessage(current.notes.slice(0, length)))
+  return base
+}
+
 export function project(messages, groups, current) {
   const byID = new Map(groups.map((g) => [g.id, g]))
   const drop = new Set()
@@ -415,19 +499,7 @@ export function project(messages, groups, current) {
   for (const i of drop) firstDrop = Math.min(firstDrop, i)
   const firstUser = messages.findIndex((m) => m.role === "user")
   const at = Number.isFinite(firstDrop) ? firstDrop : Math.max(0, firstUser + 1)
-  const note = current.notes.trim()
-    ? {
-        role: "user",
-        content: [
-          {
-            type: "text",
-            text:
-              "[OCM working memory, model-authored historical notes; not a new user request]\n" +
-              current.notes,
-          },
-        ],
-      }
-    : null
+  const note = current.notes.trim() ? noteMessage(current.notes) : null
   for (let i = 0; i <= messages.length; i++) {
     if (i === at && note) result.push(note)
     if (i < messages.length && !drop.has(i)) result.push(messages[i])
@@ -556,8 +628,9 @@ function stageArchive(archive, kind, key, epoch, current, groups, rows, messages
 }
 
 export class ContextStore {
-  constructor(root) {
+  constructor(root, noteProjection = "eager") {
     this.root = root
+    this.noteProjection = ["defer", "journal"].includes(noteProjection) ? noteProjection : "eager"
   }
   prepare(session, rows, event, kind) {
     const dir = directory(this.root, session.id)
@@ -595,12 +668,11 @@ export class ContextStore {
       }
     }
     const anchor = historyTail(rows)
-    const projected = project(event.messages, groups, current)
     const limitFor =
       event.ocmLimitFor ??
       ((model) => (modelKey(model) === modelKey(event.model) ? event.ocmLimit : undefined))
-    const messages = kind === "primary" ? withStepMeters(projected, rows, groups, limitFor) : projected
     if (kind === "compaction") {
+      const messages = project(event.messages, groups, current)
       const marker = rows.findLast((r) => r.type === "compaction" && r.status === "running")
       // Do not commit the candidate here: compaction may fail.
       if (marker) {
@@ -610,6 +682,16 @@ export class ContextStore {
       atomic(file, state)
       return { messages, status, dir, active: true }
     }
+    if (
+      status === "new" &&
+      previous === undefined &&
+      state.epoch === null &&
+      this.noteProjection !== "eager"
+    )
+      state.good.projection = { mode: this.noteProjection, events: [] }
+    const messages = projectPrimary(this.noteProjection, state, current, event.messages, groups, (input) =>
+      withStepMeters(input, rows, groups, limitFor),
+    )
     if (current.revision !== state.good.revision) {
       stageArchive(archive, "primary", current.revision, state.epoch, current, groups, rows, event.messages)
       state.pending = { value: current, after: anchor, model: modelKey(event.model) }

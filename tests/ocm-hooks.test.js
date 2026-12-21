@@ -79,7 +79,7 @@ test("deletion fences an in-flight hook without affecting another session", asyn
 
 // A native Effect can interrupt the wait on a Promise hook without cancelling
 // the JS callback itself. Hold the history snapshot, not the journal write.
-async function lifecycle(id) {
+async function lifecycle(id, noteProjection) {
   const model = { providerID: "fixture", id: "model", variant: "high" }
   const session = { id, model }
   const dir = join(state, "opencode", "context", id)
@@ -120,7 +120,7 @@ async function lifecycle(id) {
       ]),
     )
   const dispose = await plugin.setup({
-    options: { shellFirst: false, recall: false },
+    options: { shellFirst: false, recall: false, noteProjection },
     session: {
       hook: async (name, fn) => {
         hooks[name] = fn
@@ -173,13 +173,13 @@ async function lifecycle(id) {
   }
   await hooks.context(event())
   const draft = JSON.parse(readFileSync(join(dir, "memory.json"), "utf8"))
-  draft.exclude = ["old"]
+  if (!noteProjection) draft.exclude = ["old"]
   draft.notes = "KEEP_ACCEPTED_NOTES"
   writeFileSync(join(dir, "memory.json"), JSON.stringify(draft))
   await hooks.context(event())
   rows.push(assistant("accepted"))
   await hooks["experimental.idle"]({ sessionID: id })
-  expect(read().good.exclude).toEqual(["old"])
+  expect(read().good.exclude).toEqual(noteProjection ? [] : ["old"])
   expect(read().good.notes).toBe("KEEP_ACCEPTED_NOTES")
   return {
     hooks,
@@ -200,6 +200,33 @@ async function lifecycle(id) {
     },
   }
 }
+
+test("projection options preserve guidance and fence superseded snapshots", async () => {
+  const systems = []
+  for (const mode of ["defer", "journal", "unknown"]) {
+    const h = await lifecycle(`ses_option_${mode}`, mode)
+    const old = await h.held()
+    try {
+      h.append("new-user")
+      const current = h.event()
+      await h.hooks.context(current)
+      systems.push(current.system)
+      const at = current.messages.findIndex((m) => m.content[0].text.includes("KEEP_ACCEPTED_NOTES"))
+      expect(at).toBe(mode === "defer" ? -1 : mode === "journal" ? 2 : 1)
+      const expected = h.files()
+      old.release()
+      await old.done
+      expect(h.files()).toEqual(expected)
+      expect(old.event.system).toEqual([])
+    } finally {
+      old.release()
+      await old.done
+      await h.dispose()
+    }
+  }
+  expect(systems[0]).toEqual(systems[2])
+  expect(systems[1]).toEqual(systems[2])
+})
 
 test("abandoned context callback cannot reset the newer view on resume", async () => {
   const h = await lifecycle("ses_resume_race")

@@ -22,6 +22,16 @@ Use one foreground command and an atomic rename. Remove an ID from `exclude` to 
 
 OCM excludes complete call/result groups. A background shell needs a matching terminal notification. Subagent launches and final reports are separate steps. Active or ambiguous work stays protected. Hiding a result does not cancel a job. User messages, system instructions, checkpoints and standalone skills are protected.
 
+## Note projection
+
+In the [plugin options](configuration.md), set `"noteProjection": "defer"` or `"noteProjection": "journal"` and start a fresh session. Remove the option or set `"eager"` to opt out. Unknown values use eager placement. Existing stock sessions stay eager; switching away from an active mode on a primary request returns that session to eager. No migration or change to `memory.json` is required.
+
+- **Eager** inserts the latest nonblank note at the first exclusion, otherwise after the first user message. Editing it can rewrite the early request prefix.
+- **Defer** keeps the full notes in the file but omits their synthetic message while history is intact. The model may need to reread the file. The first exclusion or summary request includes the latest note.
+- **Journal** appends the first full note after the metered history. A strict extension appends another full snapshot at the new tail, keeping earlier snapshots in place. Replacement or shortening starts over; blank notes remove all snapshots. A ninth snapshot or more than 8 KiB of prior marked UTF-8 text consolidates to the latest snapshot. Repetition costs input tokens.
+
+Both modes use the same historical user role and revision checks. An accepted exclusion (even after restore), completed compaction or changed metered prefix at a saved boundary selects eager placement thereafter. Failed edits and failed summaries do not commit their candidate. Positions and a prefix digest are private revision metadata, not extra archive records. No extra model call is made. Prefix reuse depends on provider formatting and caching. These modes do not implement a transparent server checkpoint or control what the server retains.
+
 ## Acceptance and recovery
 
 OCM validates revisions against `last-good.json` and the durable session history. Do not edit the journal. A successful assistant step confirms a pending edit. A rejected or stale draft falls back to the last accepted view; an invalid-request 400 or 422 with a pending edit allows one retry without it. A superseded hook cannot publish its older snapshot.

@@ -30,7 +30,7 @@ export default {
     if (!enabled) return
     const config = { enabled, subagents, shellFirst: useShell, recall: recall && recallAvailable() }
     const guidance = instructions(config)
-    const store = new ContextStore(root)
+    const store = new ContextStore(root, ctx.options?.noteProjection)
     const regs = [],
       lifetime = new AbortController()
     if (useShell) regs.push(await ctx.tool.transform(shellFirst))

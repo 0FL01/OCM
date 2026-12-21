@@ -388,3 +388,145 @@ describe("OCM projection", () => {
     expect(withStepMeters([...messages, text("new", "user", "next")], rows).slice(0, old.length)).toEqual(old)
   })
 })
+
+const mark = "[OCM working memory, model-authored historical notes; not a new user request]\n"
+const notesOf = (ms) =>
+  ms.filter((m) => !m.id && m.role === "user" && m.content[0].text?.startsWith(mark))
+    .map((m) => m.content[0].text.slice(mark.length))
+
+// Always start from unprojected messages, with a new store on every boundary.
+function trial(mode) {
+  const history = [...rows],
+    raw = [...messages]
+  const prepare = (input = raw, option = mode) =>
+    new ContextStore(root, option).prepare(session, history, evt(input), "primary")
+  const baseline = prepare().messages
+  const change = (notes, exclude = []) => {
+    edit(session, (d) => Object.assign(d, { notes, exclude }))
+    return prepare().messages
+  }
+  const complete = () => {
+    const id = `step${history.length}`
+    history.push(assistant(id, [{}]))
+    raw.push(call(id, id), result(id, "evidence"))
+    return prepare().messages
+  }
+  return { history, raw, prepare, baseline, change, complete }
+}
+
+for (const mode of ["defer", "journal"]) {
+  test(`${mode}: restart confirms only durable steps, invalid edits and rejected exclusions roll back`, () => {
+    const t = trial(mode)
+    const initial = read(session, "memory.json")
+    const preview = t.change("alpha")
+    if (mode === "defer") expect(preview).toEqual(t.baseline)
+    else expect(preview.slice(0, -1)).toEqual(t.baseline)
+    const accepted = t.complete()
+    expect(accepted.slice(0, preview.length)).toEqual(preview)
+    const view = read(session, "memory.json")
+    expect(view.notes).toBe("alpha")
+    expect(view.baseRevision).not.toBe(initial.baseRevision)
+    expect(Object.keys(view)).toEqual(Object.keys(initial))
+    for (const bad of [{ baseRevision: initial.baseRevision }, { exclude: ["u"] }, { notes: 42 }, { events: [] }]) {
+      edit(session, (d) => Object.assign(d, bad))
+      expect(t.prepare()).toMatchObject({ status: "draft-rejected", messages: accepted })
+      expect(read(session, "memory.json")).toEqual(view)
+    }
+    t.change("alpha abandoned")
+    expect(t.prepare()).toMatchObject({ status: "rolled-back", messages: accepted })
+    const excluded = t.change("latest", ["a"])
+    expect(notesOf(excluded)).toEqual(["latest"])
+    expect(contains(excluded, "OLD_SENTINEL")).toBe(false)
+    expect(store.reject(session.id)).toBe(true)
+    expect(t.prepare()).toMatchObject({ status: "provider-rejected", messages: accepted })
+    expect(existsSync(file(session, "archive/blocks/a.txt"))).toBe(false)
+    t.change("latest", ["a"])
+    t.complete()
+    expect(existsSync(file(session, "archive/blocks/a.txt"))).toBe(true)
+    const restored = t.change("restored")
+    expect(restored[1].content[0].text).toBe(mark + "restored")
+    expect(contains(restored, "OLD_SENTINEL")).toBe(true)
+    t.complete()
+    expect(t.change("restored again")[1].content[0].text).toBe(mark + "restored again")
+  })
+
+  test(`${mode}: compaction gets one latest note; only success switches to eager`, () => {
+    const t = trial(mode)
+    t.change("first")
+    t.complete()
+    t.change("first second")
+    const accepted = t.complete()
+    const marker = { type: "compaction", id: "summary", status: "running" }
+    const compact = () => new ContextStore(root, mode).prepare(session, [...t.history, marker], evt(t.raw), "compaction")
+    const summary = compact().messages
+    expect(notesOf(summary)).toEqual(["first second"])
+    expect(summary[1].content[0].text).toBe(mark + "first second")
+    expect(contains(summary, "[OCM prev")).toBe(false)
+    store.finish(session, [...t.history, { ...marker, status: "failed" }], true)
+    expect(t.prepare().messages).toEqual(accepted)
+    compact()
+    t.history.splice(0, t.history.length, { ...marker, status: "completed" })
+    t.raw.splice(0, t.raw.length, text("summary", "user", "checkpoint"), text("u2", "user", "next"))
+    expect(t.prepare().messages[1].content[0].text).toBe(mark + "first second")
+    expect(t.change("after")[1].content[0].text).toBe(mark + "after")
+  })
+
+  test(`${mode}: changed lowering falls back rather than replaying into a different prefix`, () => {
+    const t = trial(mode)
+    t.change("one")
+    t.complete()
+    const changed = [...t.raw]
+    changed[2] = result("c", "changed")
+    expect(t.prepare(changed).messages[1].content[0].text).toBe(mark + "one")
+    expect(t.change("one two")[1].content[0].text).toBe(mark + "one two")
+  })
+
+  test(`${mode}: rejecting an exclusion does not restore an invalidated prefix`, () => {
+    const t = trial(mode)
+    t.change("one")
+    t.complete()
+    const changed = [...t.raw]
+    changed[2] = result("c", "changed")
+    edit(session, (d) => Object.assign(d, { notes: "pending", exclude: ["a"] }))
+    expect(notesOf(t.prepare(changed).messages)).toEqual(["pending"])
+    expect(store.reject(session.id)).toBe(true)
+    expect(t.prepare().messages[1].content[0].text).toBe(mark + "one")
+    expect(t.change("one two")[1].content[0].text).toBe(mark + "one two")
+  })
+
+  test(`${mode}: opt out uses stock placement without changing revision`, () => {
+    const t = trial(mode)
+    t.change("one")
+    t.complete()
+    const view = read(session, "memory.json")
+    expect(t.prepare(t.raw, "eager").messages[1].content[0].text).toBe(mark + "one")
+    expect(read(session, "memory.json")).toEqual(view)
+  })
+}
+
+test("journal snapshots follow meters at stable positions; replacement and clear remove stale snapshots", () => {
+  const t = trial("journal")
+  const first = t.change("old")
+  expect(first.at(-1)).toEqual({ role: "user", content: [{ type: "text", text: mark + "old" }] })
+  const next = t.complete()
+  const extended = t.change("old + new")
+  expect(extended.slice(0, -1)).toEqual(next)
+  expect(notesOf(extended)).toEqual(["old", "old + new"])
+  expect(t.complete().slice(0, extended.length)).toEqual(extended)
+  expect(notesOf(t.change("old + replacement"))).toEqual(["old + replacement"])
+  expect(notesOf(t.complete())).toEqual(["old + replacement"])
+  expect(notesOf(t.change("  "))).toEqual([])
+  expect(notesOf(t.complete())).toEqual([])
+})
+
+test("journal bounds snapshot count and repeated marked UTF-8 bytes, not the latest note", () => {
+  const t = trial("journal")
+  for (let i = 1; i <= 9; i++) {
+    expect(notesOf(t.change("a".repeat(i)))).toHaveLength(i <= 8 ? i : 1)
+    t.complete()
+  }
+  const large = "界".repeat(2710)
+  t.change(large)
+  t.complete()
+  expect(notesOf(t.change(large + "!"))).toEqual([large + "!"])
+})
