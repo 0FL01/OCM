@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 285" role="img">
+<title>Input tokens before and after a context edit</title><desc>501 matched pairs   /   Bars show the middle 50% of requests. Dots mark the medians.</desc>
+<rect width="900" height="285" rx="16" fill="#f7f9fc"/>
+<g font-family="Arial, Liberation Sans, sans-serif">
+<text x="32" y="41" font-size="25" fill="#162a40" text-anchor="start" font-weight="700">Input tokens before and after a context edit</text>
+<text x="32" y="70" font-size="17" fill="#52667b" text-anchor="start" font-weight="400">501 matched pairs   /   Bars show the middle 50% of requests. Dots mark the medians.</text>
+<path d="M145 100 L145 235" stroke="#d8e1eb" stroke-width="1"/>
+<text x="145" y="260" font-size="16" fill="#52667b" text-anchor="middle" font-weight="400">0</text>
+<path d="M261 100 L261 235" stroke="#d8e1eb" stroke-width="1"/>
+<text x="261" y="260" font-size="16" fill="#52667b" text-anchor="middle" font-weight="400">20k</text>
+<path d="M377 100 L377 235" stroke="#d8e1eb" stroke-width="1"/>
+<text x="377" y="260" font-size="16" fill="#52667b" text-anchor="middle" font-weight="400">40k</text>
+<path d="M493 100 L493 235" stroke="#d8e1eb" stroke-width="1"/>
+<text x="493" y="260" font-size="16" fill="#52667b" text-anchor="middle" font-weight="400">60k</text>
+<path d="M609 100 L609 235" stroke="#d8e1eb" stroke-width="1"/>
+<text x="609" y="260" font-size="16" fill="#52667b" text-anchor="middle" font-weight="400">80k</text>
+<path d="M725 100 L725 235" stroke="#d8e1eb" stroke-width="1"/>
+<text x="725" y="260" font-size="16" fill="#52667b" text-anchor="middle" font-weight="400">100k</text>
+<path d="M841 100 L841 235" stroke="#d8e1eb" stroke-width="1"/>
+<text x="841" y="260" font-size="16" fill="#52667b" text-anchor="middle" font-weight="400">120k</text>
+<text x="32" y="141" font-size="18" fill="#4363b5" text-anchor="start" font-weight="700">Before</text>
+<path d="M636.649 135 L802.784 135" stroke="#4363b5" stroke-width="10"/>
+<circle cx="717.588" cy="135" r="10" fill="#f7f9fc"/>
+<circle cx="717.588" cy="135" r="7" fill="#4363b5"/>
+<text x="717.588" y="118" font-size="18" fill="#162a40" text-anchor="middle" font-weight="700">98,722</text>
+<text x="32" y="226" font-size="18" fill="#007465" text-anchor="start" font-weight="700">After</text>
+<path d="M326.059 220 L535.12 220" stroke="#007465" stroke-width="10"/>
+<circle cx="479.515" cy="220" r="10" fill="#f7f9fc"/>
+<circle cx="479.515" cy="220" r="7" fill="#007465"/>
+<text x="479.515" y="203" font-size="18" fill="#162a40" text-anchor="middle" font-weight="700">57,675</text>
+</g>
+</svg>

@@ -1,6 +1,27 @@
 # OCM — OpenCode Context Manager
 
-OCM lets the model decide which completed steps to keep in context. It can hide a long build log, keep the error in its notes, and bring the log back when it needs the details. OpenCode keeps the original session history.
+**The shell lets the model decide what enters its context. OCM lets it decide what stays.**
+
+OCM adapts [Freehand](https://microsoft.github.io/FreeHand/) to OpenCode 2. A model can filter a build log before reading it, keep the error in its notes, then drop the log from the next request. It can restore the step or search the archive later. OpenCode keeps the original history.
+
+## Long-running sessions
+
+Across four development sessions, GPT-6.3 Astra completed **15,506 model steps**. OpenCode attempted native compaction only once, and that attempt failed.
+
+![Input tokens and archive events in the first 2,500 Astra steps of the same four sessions](docs/assets/context-horizon.svg)
+
+Median input was **95,012 tokens** over steps 1–500 and **84,364** over steps 2,001–2,500. The model chose when to edit memory. Across the four sessions, the median interval between edits ranged from 15 to 49 steps.
+
+| Across all four runs | Observed |
+| --- | ---: |
+| Longest run | 6,699 Astra steps |
+| Median / 95th percentile input | 89,253 / 255,483 tokens |
+| Input tokens read from cache | 96.8% |
+| Tool calls made through the shell | 96.9% |
+
+In a broader sample of 16 sessions, we inferred **501 context edits** from archive activity. The median drop on the next request was **42,732 input tokens**. The median percentage drop was **48.7%**. Edits can invalidate cached input, so this is not a cost estimate.
+
+[Measurements, cache trade-offs and limitations](docs/measurements.md) · [Measure your own sessions locally](benchmarks/README.md)
 
 ## Install
 
