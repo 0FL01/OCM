@@ -27,6 +27,7 @@ HOST = "127.0.0.1"
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = "OCM_READ_RESULT_87b13"
 NOTE = "OCM_NOTE_8f790"
+REJECT = "OCM_REJECT_DRAFT"
 METER = "[OCM prev 2% 2000/100000 cache 25%]"
 SUMMARY = "## Objective\n- OCM_CHECKPOINT\n\n## Next Move\n1. (none)"
 REMOVED = {
@@ -45,6 +46,14 @@ class Provider(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         first = not self.server.requests
         self.server.requests.append(request)
+        if REJECT in json.dumps(request["messages"]):
+            body = json.dumps({"error": {"message": "Fixture rejected draft", "type": "invalid_request_error"}}).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if first:
             # Only the actual native read result can introduce MARKER into history.
             delta = {"tool_calls": [{
@@ -175,7 +184,7 @@ def exercise(post, requests, home):
             post(f"session/{sid}/prompt", text=text)
         post(f"experimental/session/{sid}/wait")
         batch = requests[start:]
-        assert len(batch) == (2 if start == 0 or text == "Check restoration" else 1), f"{text}: got {len(batch)} requests"
+        assert len(batch) == (2 if start == 0 or text in ("Check restoration", "Check rollback") else 1), f"{text}: got {len(batch)} requests"
         for request in batch:
             tools = {tool["function"]["name"] for tool in request["tools"]}
             assert {"shell", "read"} <= tools and not REMOVED & tools, sorted(tools)
@@ -192,9 +201,9 @@ def exercise(post, requests, home):
     entries = (context / "index.jsonl").read_text().splitlines()
     (block,) = [e["id"] for e in map(json.loads, entries) if e["tools"] == ["read"]]
 
-    def edit(exclude):
+    def edit(exclude, notes=NOTE):
         draft = json.loads(memory.read_text())
-        draft.update(exclude=exclude, notes=NOTE)
+        draft.update(exclude=exclude, notes=notes)
         tmp = memory.with_suffix(".tmp")
         tmp.write_text(json.dumps(draft))
         tmp.replace(memory)
@@ -207,6 +216,11 @@ def exercise(post, requests, home):
     restored = turn("Check restoration")
     assert MARKER in restored and METER in restored and NOTE in restored
     assert "RECALL_READY" in restored, "ocm-recall is not available in the agent shell"
+
+    edit([block], REJECT)
+    retried = turn("Check rollback")
+    assert REJECT in json.dumps(requests[-2]["messages"])
+    assert REJECT not in retried and MARKER in retried and NOTE in retried
 
     # The compaction hook must honor a fresh draft, not just the last accepted view.
     edit([block])
@@ -227,6 +241,7 @@ def main():
     parser.add_argument("--opencode", default=str(native) if native.is_file() else "opencode",
                         help="native executable (default: ~/.opencode/bin/opencode or opencode on PATH)")
     parser.add_argument("--plugin", help="GitHub package spec (default: this checkout)")
+    parser.add_argument("--profile", action="store_true", help="also apply the bundled shell-first config")
     args = parser.parse_args()
     if not __debug__:
         parser.error("assertions must be enabled; do not use python -O")
@@ -243,11 +258,16 @@ def main():
         mock.requests = []
         threading.Thread(target=mock.serve_forever, daemon=True).start()
         try:
-            with opencode(Path(binary).absolute(), home, config(plugin, mock.server_port)) as post:
+            settings = config(plugin, mock.server_port)
+            if args.profile:
+                profile = json.loads((ROOT / "config/shell-first.jsonc").read_text())
+                settings["plugins"].extend(profile.pop("plugins")[1:])
+                settings.update(profile)
+            with opencode(Path(binary).absolute(), home, settings) as post:
                 exercise(post, mock.requests, home)
         finally:
             mock.shutdown()
-    print(f"PASS: tools, meter, exclude/restore, manual compaction and archive ({plugin})")
+    print(f"PASS: tools, meter, exclude/restore, rollback, manual compaction and archive ({plugin})")
 
 
 if __name__ == "__main__":

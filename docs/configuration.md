@@ -55,3 +55,14 @@ opencode plugin remove github:0FL01/OCM#v0.1.0
 For the full profile, restore your previous settings too. If nothing else changed, restore the backup printed by the installer. Backups are private files under `${XDG_STATE_HOME:-$HOME/.local/state}/opencode/ocm-backups/` and may contain sensitive settings. If the installer created a new file, remove only the entries it added. If both global JSON and JSONC files exist or the config is a symlink, merge the profile manually.
 
 Removing the plugin does not erase session data. OpenCode continues from its own history.
+
+## Verify a checkout
+
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun test
+python3 tests/smoke.py --opencode /path/to/opencode
+python3 tests/smoke.py --opencode /path/to/opencode --plugin github:0FL01/OCM#v0.1.0 --profile
+```
+
+The smoke test starts a temporary server with its own home, database and loopback provider. It checks the tool list sent to the model, meter, exclusion, restore, shell access to recall, HTTP 400 rollback, compaction and archive. The GitHub variant downloads the package. No provider account is required.

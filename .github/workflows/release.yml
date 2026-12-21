@@ -1,0 +1,123 @@
+name: Release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        env:
+          BASE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then
+            BASE=$(git hash-object -t tree -w /dev/null)
+          elif ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$BASE"
+          fi
+          status=0
+          git diff --quiet --no-renames "$BASE" "$GITHUB_SHA" -- . ':(exclude,glob)**/*.md' || status=$?
+          case $status in
+            0) echo 'code=false' >> "$GITHUB_OUTPUT" ;;
+            1) echo 'code=true' >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
+  test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: OpenCode ${{ matrix.version }} / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            version: 2.5.1
+            asset: opencode-linux-x64.tar.gz
+            digest: 44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def
+          - os: ubuntu-latest
+            version: 2.6.6
+            asset: opencode-linux-x64.tar.gz
+            digest: 66c939505a2f03124afbe472501be419ab12c41458563ae09932c8bc6aa5072e
+          - os: macos-15
+            version: 2.5.1
+            asset: opencode-darwin-arm64.zip
+            digest: f24bb17c7176a9064827b5098d953583aed4df89b01432ae99abfe3e6068e5ca
+          - os: macos-15
+            version: 2.6.6
+            asset: opencode-darwin-arm64.zip
+            digest: bb743972e90a818371c432e7076646b7fb2872b94c8b3ebd31717de4c636253d
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.6
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun test
+      - name: Native smoke test
+        env:
+          ASSET: ${{ matrix.asset }}
+          DIGEST: ${{ matrix.digest }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSLO "https://github.com/anomalyco/opencode/releases/download/v$VERSION/$ASSET"
+          echo "$DIGEST  $ASSET" | shasum -a 256 -c -
+          case "$ASSET" in
+            *.zip) unzip -q "$ASSET" ;;
+            *) tar xzf "$ASSET" ;;
+          esac
+          ./opencode --version
+          python3 "$GITHUB_WORKSPACE/tests/smoke.py" --opencode "$RUNNER_TEMP/opencode"
+          python3 "$GITHUB_WORKSPACE/tests/smoke.py" --opencode "$RUNNER_TEMP/opencode" \
+            --plugin "github:$GITHUB_REPOSITORY#$GITHUB_SHA" --profile
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: ocm-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Publish new package versions from the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$(node -p 'require("./package.json").version')"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if git rev-parse --verify --quiet "refs/tags/$tag"; then
+            echo "$tag already exists; not moving an existing release."
+            exit 0
+          fi
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          previous=$(git describe --tags --match 'v[0-9]*' --abbrev=0 "$GITHUB_SHA^" 2>/dev/null || true)
+          range=$GITHUB_SHA
+          if [[ -n "$previous" ]]; then range="$previous..$GITHUB_SHA"; fi
+          {
+            printf 'Commit: [%s](%s/commit/%s) %s\n\n' "$GITHUB_SHA" "$url" "$GITHUB_SHA" "$(git show -s --format=%s)"
+            printf 'Install: `opencode plugin add github:%s#%s`\n\n' "$GITHUB_REPOSITORY" "$tag"
+            printf 'Full shell-first profile: `npx github:%s#%s --apply`\n\n' "$GITHUB_REPOSITORY" "$tag"
+            printf 'OpenCode 2.5.1 and 2.6.6 on Linux and macOS. Windows is untested.\n\n'
+            if [[ -n "$previous" ]]; then printf '[Changes since %s](%s/compare/%s...%s)\n\n' "$previous" "$url" "$previous" "$GITHUB_SHA"; fi
+            printf '%s commits:\n\n' "$(git rev-list --count "$range")"
+            git log --reverse --format="- [%h]($url/commit/%H) %s" "$range"
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes-file "$RUNNER_TEMP/notes.md"

@@ -90,7 +90,13 @@ function run() {
     rmSync(tmp, { force: true })
   }
 }
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const entry = process.argv[1]
+if (
+  import.meta.main ??
+  (entry &&
+    lstatSync(entry, { throwIfNoEntry: false }) &&
+    realpathSync(entry) === fileURLToPath(import.meta.url))
+) {
   try {
     run()
   } catch (error) {

@@ -4,7 +4,9 @@ OCM lets the model decide which completed steps to keep in context. It can hide 
 
 ## Install
 
-**OpenCode 2.5.1 or later** (tested on 2.5.1 and 2.6.6). Linux and macOS. Windows is untested and not guaranteed to work. Python 3 with SQLite is optional for cross-session search.
+Minimum tested version: **OpenCode 2.5.1**. [CI](https://github.com/0FL01/OCM/actions) runs OpenCode 2.5.1 and 2.6.6 on Linux (x64) and macOS (Apple Silicon). Windows is untested and not guaranteed to work.
+
+Python 3 with SQLite is optional for cross-session search.
 
 Install the server plugin from GitHub:
 
@@ -47,6 +49,6 @@ Archives can contain prompts, commands and output. They are local files, not a s
 
 ## Credits and sources
 
-OCM adapts the shell, editable memory and usage meter from [Freehand](https://microsoft.github.io/FreeHand/) by Zezi Zeng et al. to OpenCode 2. It retains OpenCode's tools for visual input and delegation, and OpenCode’s compaction fallback.
+OCM adapts the shell, editable memory and usage meter from [Freehand](https://microsoft.github.io/FreeHand/) by Zezi Zeng et al. to OpenCode 2. OpenCode still handles visual input, delegation and compaction.
 
 [Paper](https://arxiv.org/abs/2612.02442) · [Microsoft reference implementation](https://github.com/microsoft/FreeHand) · [OpenCode server plugin API](https://opencode.ai/docs/build/plugins/server)
