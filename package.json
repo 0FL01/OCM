@@ -1,0 +1,14 @@
+{
+  "name": "opencode-ocm",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Model-managed context for OpenCode 2. Editable working memory, searchable history, and a shell-first toolset.",
+  "license": "MIT",
+  "repository": "github:0FL01/OCM",
+  "type": "module",
+  "exports": { ".": "./src/index.js" },
+  "files": ["src", "bin", "config", "scripts"],
+  "bin": { "ocm-profile": "./scripts/profile.js" },
+  "dependencies": { "jsonc-parser": "3.3.1" },
+  "scripts": { "test": "bun test" }
+}

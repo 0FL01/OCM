@@ -1,0 +1,23 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    "github:0FL01/OCM#v0.1.0",
+    "-opencode.tool.write",
+    "-opencode.tool.edit",
+    "-opencode.tool.patch",
+    "-opencode.tool.glob",
+    "-opencode.tool.grep",
+    "-opencode.tool.cd",
+    "-opencode.tool.todo",
+    "-opencode.tool.image-generate",
+    "-opencode.tool.video-generate",
+    "-opencode.tool.websearch",
+    "-opencode.browser",
+    "-opencode.websearch.*",
+    "-opencode.prompt.openai"
+  ],
+  "shell": "bash",
+  "websearch": false,
+  "compaction": { "auto": true, "background": false, "keep": { "tokens": 0 } },
+  "experimental": { "compaction_jobs": true, "image_generate": false }
+}

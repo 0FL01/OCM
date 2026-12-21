@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""List searchable peer archives using only read-only session metadata."""
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import sys
+
+SESSION_ID = re.compile(r"ses_[a-zA-Z0-9_-]{1,160}\Z")
+
+
+def valid_id(value):
+    return isinstance(value, str) and SESSION_ID.fullmatch(value) is not None
+
+
+def xdg(name, default):
+    path = Path(os.environ.get(name) or Path.home() / default)
+    if not path.is_absolute():
+        raise ValueError("relative XDG path")
+    return path
+
+
+def is_type(path, predicate):
+    try:
+        return predicate(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def archive(root, sid):
+    if not valid_id(sid):
+        return None
+    base = root / sid / "archive"
+    blocks = base / "blocks"
+    index = base / "index.jsonl"
+    if not all(is_type(p, stat.S_ISDIR) for p in (root, root / sid, base, blocks)):
+        return None
+    if not is_type(index, stat.S_ISREG) or not index.stat().st_size:
+        return None
+    # The published index is the catalog; hidden staging files are not visible.
+    count = 0
+    with index.open(encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                count += 1
+    return (blocks, count) if count else None
+
+
+def peers(db, sid):
+    current = db.execute(
+        "SELECT project_id, workspace_id, directory FROM session_v2 WHERE id=?", (sid,)
+    ).fetchone()
+    if current is None or not current["project_id"]:
+        raise ValueError("unknown session")
+    # An explicit workspace is a separate scope. 'global' is shared by
+    # unrelated non-Git directories, so require an exact directory there.
+    return db.execute(
+        """SELECT id, title, directory, parent_id, time_updated
+           FROM session_v2
+           WHERE project_id=? AND workspace_id IS ? AND id<>?
+             AND (? <> 'global' OR directory=?) AND revert IS NULL
+           ORDER BY time_updated DESC, id DESC""",
+        (current["project_id"], current["workspace_id"], sid,
+         current["project_id"], current["directory"]),
+    )
+
+
+def main(args):
+    if not args or args[0] not in ("list", "paths", "_allow-blocks"):
+        print("usage: ocm-recall list | paths", file=sys.stderr)
+        return 2
+    mode = args[0]
+    if (mode == "_allow-blocks" and len(args) < 2) or (mode != "_allow-blocks" and len(args) != 1):
+        return 2
+    sid = os.environ.get("OPENCODE_SESSION_ID")
+    if not valid_id(sid):
+        raise ValueError("no valid current session")
+    root = xdg("XDG_STATE_HOME", ".local/state") / "opencode" / "context"
+    database = xdg("XDG_DATA_HOME", ".local/share") / "opencode" / "opencode.db"
+    db = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=2)
+    try:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        db.row_factory = sqlite3.Row
+        if mode == "_allow-blocks":
+            # Only exact published block directories, including the native
+            # external_directory boundary suffix. Never allow archive/* or
+            # another session's live state. This is not a filesystem sandbox.
+            requested = set(args[1:])
+            allowed = set()
+            for row in peers(db, sid):
+                path = root / row["id"] / "archive" / "blocks"
+                matches = requested & {str(path), str(path) + "/*"}
+                if matches and archive(root, row["id"]):
+                    allowed.update(matches)
+                if allowed == requested:
+                    return 0
+            return 1
+        for row in peers(db, sid):
+            result = archive(root, row["id"])
+            if result is None:
+                continue
+            path, count = result
+            if mode == "paths":
+                print(path)
+            else:
+                print(json.dumps({
+                    "sessionID": row["id"], "title": row["title"],
+                    "directory": row["directory"], "parentID": row["parent_id"],
+                    "updated": row["time_updated"], "blocks": count,
+                    "path": str(path),
+                }, ensure_ascii=False))
+        return 0
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, sqlite3.Error, ValueError):
+        print("ocm-recall: unable to read current session metadata or archive catalog", file=sys.stderr)
+        sys.exit(1)
