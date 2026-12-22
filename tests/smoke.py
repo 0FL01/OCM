@@ -2,7 +2,7 @@
 """Exercise OCM through native OpenCode 2 and a loopback Chat Completions server.
 
 python3 tests/smoke.py --opencode /path/to/opencode
-python3 tests/smoke.py --plugin github:0FL01/OCM#v0.1.0
+python3 tests/smoke.py --plugin github:0FL01/OCM#v0.2.0
 
 The default loads the checkout directly. A GitHub spec requires network access;
 only test trusted revisions, since plugins run with the user's privileges.
@@ -46,7 +46,8 @@ class Provider(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         first = not self.server.requests
         self.server.requests.append(request)
-        if REJECT in json.dumps(request["messages"]):
+        messages = json.dumps(request["messages"])
+        if REJECT in messages:
             body = json.dumps({"error": {"message": "Fixture rejected draft", "type": "invalid_request_error"}}).encode()
             self.send_response(400)
             self.send_header("Content-Type", "application/json")
@@ -54,12 +55,21 @@ class Provider(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if all(f"OCM_DONE_{i}" in messages for i in range(3)):
+            self.server.delivered.set()
         if first:
             # Only the actual native read result can introduce MARKER into history.
             delta = {"tool_calls": [{
                 "index": 0, "id": "call_fixture", "type": "function",
                 "function": {"name": "read", "arguments": '{"path":"fixture.txt"}'},
             }]}
+        elif request["messages"][-1]["content"] == "Run parallel shells":
+            delta = {"tool_calls": [{
+                "index": i, "id": f"call_parallel_{i}", "type": "function",
+                "function": {"name": "shell", "arguments": json.dumps({
+                    "command": f"printf 'OCM_DONE_%s' {i}", "background": i != 0,
+                })},
+            } for i in range(3)]}
         elif request["messages"][-1]["content"] == "Check restoration":
             # Split the output sentinel so the tool arguments cannot satisfy the assertion.
             cmd = "command -v ocm-recall && ocm-recall paths && printf 'RECALL_%s' READY"
@@ -171,7 +181,7 @@ def opencode(binary, home, settings):
                 proc.kill()
 
 
-def exercise(post, requests, home):
+def exercise(post, requests, home, delivered):
     sid = post("session", title="OCM smoke", model={"providerID": "mock", "id": "test"})["id"]
     context = home / "state" / "opencode" / "context" / sid
     memory = context / "memory.json"
@@ -198,6 +208,7 @@ def exercise(post, requests, home):
     meter = json.loads((context / "meter.json").read_text())
     assert meter["lastInputTokens"] == 2000 and meter["lastCachedTokens"] == 500, meter
     assert meter["utilization"] == 0.02, meter
+    assert meter["lastUncachedTokens"] == 1500 and meter["breakdown"]["removableMessageBytes"] > 0
     entries = (context / "index.jsonl").read_text().splitlines()
     (block,) = [e["id"] for e in map(json.loads, entries) if e["tools"] == ["read"]]
 
@@ -212,7 +223,13 @@ def exercise(post, requests, home):
     hidden = turn("Check exclusion")
     assert MARKER not in hidden and "call_fixture" not in hidden and NOTE in hidden
     assert METER not in hidden, "orphaned step meter"
-    edit([])
+    before = requests[-1]["messages"]
+    extension = "\nOCM_APPEND_F3D1"
+    edit([block], NOTE + extension)
+    extended = turn("Check append")
+    assert requests[-1]["messages"][:len(before)] == before, "appending a note rewrote earlier provider input"
+    assert extended.count(NOTE) == 1 and "OCM_APPEND_F3D1" in extended and MARKER not in extended
+    edit([], NOTE + extension)
     restored = turn("Check restoration")
     assert MARKER in restored and METER in restored and NOTE in restored
     assert "RECALL_READY" in restored, "ocm-recall is not available in the agent shell"
@@ -220,12 +237,12 @@ def exercise(post, requests, home):
     edit([block], REJECT)
     retried = turn("Check rollback")
     assert REJECT in json.dumps(requests[-2]["messages"])
-    assert REJECT not in retried and MARKER in retried and NOTE in retried
+    assert REJECT not in retried and MARKER in retried and NOTE in retried and "OCM_APPEND_F3D1" in retried
 
     # The compaction hook must honor a fresh draft, not just the last accepted view.
     edit([block])
     summary_request = turn()
-    assert MARKER not in summary_request and NOTE in summary_request
+    assert MARKER not in summary_request and NOTE in summary_request and "OCM_APPEND_F3D1" not in summary_request
     resumed = turn("Resume after compaction")
     assert "OCM_CHECKPOINT" in resumed and NOTE in resumed and MARKER not in resumed
     assert json.loads(memory.read_text())["exclude"] == []
@@ -233,6 +250,22 @@ def exercise(post, requests, home):
     assert MARKER in (archive / f"{block}.txt").read_text()
     # This user prompt was never excluded; only compaction can have archived it.
     assert any("Check restoration" in path.read_text() for path in archive.glob("*.txt"))
+
+    # Synchronize on the actual native notices: their order and number of turns vary.
+    post(f"session/{sid}/prompt", text="Run parallel shells")
+    assert delivered.wait(15), "missing background shell results"
+    post(f"experimental/session/{sid}/wait")
+    entries = (context / "index.jsonl").read_text().splitlines()
+    (group,) = [e for e in map(json.loads, entries) if e["tools"] == ["shell"] * 3]
+    assert group["noticeCount"] == 2 and group["prefixBytes"] > 0
+    edit([group["id"]])
+    hidden = turn("Hide parallel shells")
+    assert "call_parallel_" not in hidden and "OCM_DONE_" not in hidden
+    archived = (archive / f"{group['id']}.txt").read_text()
+    assert all(f"OCM_DONE_{i}" in archived for i in range(3))
+    edit([])
+    restored = turn("Restore parallel shells")
+    assert all(f"OCM_DONE_{i}" in restored for i in range(3))
 
 
 def main():
@@ -256,6 +289,7 @@ def main():
             ThreadingHTTPServer((HOST, 0), Provider) as mock:
         home = Path(temp)
         mock.requests = []
+        mock.delivered = threading.Event()
         threading.Thread(target=mock.serve_forever, daemon=True).start()
         try:
             settings = config(plugin, mock.server_port)
@@ -264,10 +298,10 @@ def main():
                 settings["plugins"].extend(profile.pop("plugins")[1:])
                 settings.update(profile)
             with opencode(Path(binary).absolute(), home, settings) as post:
-                exercise(post, mock.requests, home)
+                exercise(post, mock.requests, home, mock.delivered)
         finally:
             mock.shutdown()
-    print(f"PASS: tools, meter, exclude/restore, rollback, manual compaction and archive ({plugin})")
+    print(f"PASS: tools, meter, anchored append, parallel shells, exclude/restore, rollback, manual compaction and archive ({plugin})")
 
 
 if __name__ == "__main__":

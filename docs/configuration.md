@@ -7,13 +7,13 @@ OpenCode loads OCM as a server plugin. Use one entry in `opencode.json` or `open
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "github:0FL01/OCM#v0.1.0",
+      "package": "github:0FL01/OCM#v0.2.0",
       "options": {
         "enabled": true,
         "subagents": true,
         "shellFirst": true,
         "recall": true,
-        "noteProjection": "eager"
+        "noteProjection": "anchored"
       }
     }
   ]
@@ -24,7 +24,7 @@ OpenCode loads OCM as a server plugin. Use one entry in `opencode.json` or `open
 - `subagents: false` limits context editing to root sessions. Tool transforms apply to the whole OpenCode location, including children.
 - `shellFirst: false` skips tool removal and shell guidance. This cannot re-enable plugins disabled by your config.
 - `recall: false` disables the cross-session helper and its permission handling. The current session's local archive still works.
-- `noteProjection`: `"eager"` (default), `"defer"` or `"journal"`. Use a build containing this option; older releases ignore it. [Placement and trade-offs](memory.md#note-projection).
+- `noteProjection`: `"anchored"` (default), `"eager"` (v0.1.0 placement), or experimental `"defer"` / `"journal"`. Unknown values use eager. [Placement and trade-offs](memory.md#note-projection).
 
 Use a local shell that shares the server's state directory. Avoid running multiple context editors or two servers on the same session. Remove any older loose `ocm.js` and `shell-first.js` plugins before switching. OCM uses the existing version 1 memory files; no database migration is needed.
 
@@ -51,7 +51,7 @@ To update, replace the Git tag in the existing plugin entry. Do not add a second
 For the plugin alone:
 
 ```sh
-opencode plugin remove github:0FL01/OCM#v0.1.0
+opencode plugin remove github:0FL01/OCM#v0.2.0
 ```
 
 For the full profile, restore your previous settings too. If nothing else changed, restore the backup printed by the installer. Backups are private files under `${XDG_STATE_HOME:-$HOME/.local/state}/opencode/ocm-backups/` and may contain sensitive settings. If the installer created a new file, remove only the entries it added. If both global JSON and JSONC files exist or the config is a symlink, merge the profile manually.
@@ -64,7 +64,7 @@ Removing the plugin does not erase session data. OpenCode continues from its own
 bun install --frozen-lockfile --ignore-scripts
 bun test
 python3 tests/smoke.py --opencode /path/to/opencode
-python3 tests/smoke.py --opencode /path/to/opencode --plugin github:0FL01/OCM#v0.1.0 --profile
+python3 tests/smoke.py --opencode /path/to/opencode --plugin github:0FL01/OCM#v0.2.0 --profile
 ```
 
-The smoke test starts a temporary server with its own home, database and loopback provider. It checks the tool list sent to the model, meter, exclusion, restore, shell access to recall, HTTP 400 rollback, compaction and archive. The GitHub variant downloads the package. No provider account is required.
+The smoke test starts a temporary server with its own home, database and loopback provider. It checks the tool list sent to the model, meter, stable prefix on append with exclusions, parallel background shells, exclusion, restore, shell access to recall, HTTP 400 rollback, compaction and archive. The GitHub variant downloads the package. No provider account is required.

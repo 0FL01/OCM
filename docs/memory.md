@@ -20,17 +20,32 @@ mv "$tmp" "$d/memory.json"
 
 Use one foreground command and an atomic rename. Remove an ID from `exclude` to restore the step before the next checkpoint. Notes are limited to 64 KiB; the whole draft to 512 KiB. Notes enter the request as historical, model-authored text, never as system instructions.
 
-OCM excludes complete call/result groups. A background shell needs a matching terminal notification. Subagent launches and final reports are separate steps. Active or ambiguous work stays protected. Hiding a result does not cancel a job. User messages, system instructions, checkpoints and standalone skills are protected.
+OCM excludes complete call/result groups. One assistant step can contain several shell commands. Each background command, including a foreground command moved to the background, needs exactly one matching terminal notification. The launch, all call/result pairs and all its notices hide and return together. Interleaved messages are not part of the group. Subagent launches and final reports are separate steps. Active or ambiguous work stays protected. Hiding a result does not cancel a job. User messages, system instructions, checkpoints and standalone skills are protected.
 
 ## Note projection
 
-In the [plugin options](configuration.md), set `"noteProjection": "defer"` or `"noteProjection": "journal"` and start a fresh session. Remove the option or set `"eager"` to opt out. Unknown values use eager placement. Existing stock sessions stay eager; switching away from an active mode on a primary request returns that session to eager. No migration or change to `memory.json` is required.
+**Anchored** (default since v0.2.0) places a new note at the end of the current request, after any tool results and step meter. It stays at that original message boundary, even when blocks before or at the boundary are hidden or restored. Appending text adds only the suffix, labelled as a continuation. A rewrite or shortening replaces the old fragments with one new note; clearing removes all fragments. There is no generated summary or delayed application. After 128 fragments a further append extends the last fragment at the new boundary instead of growing the journal.
 
-- **Eager** inserts the latest nonblank note at the first exclusion, otherwise after the first user message. Editing it can rewrite the early request prefix.
-- **Defer** keeps the full notes in the file but omits their synthetic message while history is intact. The model may need to reread the file. The first exclusion or summary request includes the latest note.
-- **Journal** appends the first full note after the metered history. A strict extension appends another full snapshot at the new tail, keeping earlier snapshots in place. Replacement or shortening starts over; blank notes remove all snapshots. A ninth snapshot or more than 8 KiB of prior marked UTF-8 text consolidates to the latest snapshot. Repetition costs input tokens.
+`memory.json` still contains the complete note. Only private message IDs and slice boundaries are needed to reconstruct the fragments. Existing v0.1.0 notes and notes carried across a checkpoint keep their original eager placement until edited. Missing or ambiguous boundaries use one full note instead of guessing an insertion point. Compaction also sees only the latest full note. No migration or new session is required.
 
-Both modes use the same historical user role and revision checks. An accepted exclusion (even after restore), completed compaction or changed metered prefix at a saved boundary selects eager placement thereafter. Failed edits and failed summaries do not commit their candidate. Positions and a prefix digest are private revision metadata, not extra archive records. No extra model call is made. Prefix reuse depends on provider formatting and caching. These modes do not implement a transparent server checkpoint or control what the server retains.
+Changing earlier messages, including excluding or restoring them, can still invalidate the cache. Provider formatting and caching are outside OCM's control.
+
+Other [plugin options](configuration.md):
+
+- **Eager** inserts the latest nonblank note at the first exclusion, otherwise after the first user message.
+- Experimental **defer** omits the synthetic note while history is intact. Experimental **journal** repeats full snapshots on strict extension (up to eight snapshots and 8 KiB of prior marked text). These two modes require a fresh session and switch to eager after an accepted exclusion, a successful checkpoint or a changed metered prefix.
+
+## Observations, not a pruning policy
+
+`index.jsonl` includes `noticeCount` and `prefixBytes`, the byte offset of the group's first message in the locally projected JSON array (`null` when hidden). Group `bytes` includes the framing of its own JSON array.
+
+`meter.json` separates provider usage from local measurements:
+
+- `lastUncachedTokens` is the last measured input minus cache reads, including cache writes.
+- `breakdown` counts UTF-8 bytes of individual visible JSON messages, excluding array brackets and separators. It separates `removableMessageBytes`, `protectedMessageBytes` (split by reason in `protectedByReason`) and `ocmMessageBytes` (notes and step meters). `dormantExclusions` counts retained IDs not safely removable in this view.
+- `lastEdit` compares the prior and edited views of the **same** native history for this revision, including a pending edit. It reports `beforeBytes`, `afterBytes`, `commonPrefixBytes`, `notesChanged`, `addedExclusions` and `restoredExclusions`. These are local projections, not two provider requests or a cache hit estimate. A new revision without measurements reports `null`.
+
+OCM does not choose blocks or decide when to edit. These measurements stay in the session directory; they add no prompt instructions or extra model calls.
 
 ## Acceptance and recovery
 

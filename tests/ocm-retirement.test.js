@@ -2,7 +2,16 @@ import { test, expect } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { ContextStore, atomic, groupsFor, project, withStepMeters } from "../src/ocm.js"
+import {
+  ContextStore,
+  atomic,
+  checkpointRecords,
+  groupIndices,
+  groupsFor,
+  project,
+  withStepMeters,
+} from "../src/ocm.js"
+import { ColdArchive } from "../src/ocm-archive.js"
 
 const model = { providerID: "fixture", id: "model", variant: "medium" }
 const session = { id: "ses_fixture", model }
@@ -19,6 +28,10 @@ const launch = (id, name, metadata, input = {}) => ({
 })
 const shellStart = (id = "a", shellID = "sh_fixture", background = true) =>
   launch(id, "shell", { status: "running", shellID }, { background })
+const together = (first, ...others) => ({
+  ...first,
+  content: [first, ...others].flatMap((r) => r.content),
+})
 const childStart = (id = "a", followup = false) =>
   launch(
     id,
@@ -74,10 +87,144 @@ test("completed shell retires its complete pair and separate notification, not i
   const rows = [user, shellStart(), { id: "u2", type: "user", text: "USER_2" }, shellNotice()]
   const g = eligible(rows)
   expect(g.map((x) => x.id)).toEqual(["a"])
-  expect(g[0].notice).toBe(4)
+  expect(g[0].notices).toEqual([4])
   expect(g[0].bytes).toBe(Buffer.byteLength(JSON.stringify([...lower(rows).slice(1, 3), lower(rows)[4]])))
   expect(hide(rows, ["a"])).toEqual([text("u", "user intent"), text("u2", "USER_2")])
   expect(hide(rows, [])).toEqual(lower(rows))
+})
+
+const batch = () =>
+  together(
+    shellStart(),
+    launch("fg", "shell", { status: "completed" }, { command: "echo foreground" }),
+    shellStart("timeout", "sh_timeout", false),
+  )
+const timeoutNotice = () => shellNotice("timeout-result", "cancelled", "sh_timeout")
+
+test("parallel shells retire atomically in delivery order, preserving interleaved groups and users", () => {
+  const u2 = { id: "u2", type: "user", text: "keep this" }
+  const other = shellStart("other", "sh_other")
+  const done = shellNotice("other-result", "completed", "sh_other")
+  const rows = [user, batch(), other, timeoutNotice(), u2, done, shellNotice("n", "error")]
+  const messages = lower(rows)
+  const groups = eligible(rows)
+  expect(groups.map(groupIndices)).toEqual([
+    [1, 2, 3, 4, 7, 10],
+    [5, 6, 9],
+  ])
+  expect(groups[0].notices).toEqual([7, 10])
+  expect(groups[0].bytes).toBe(Buffer.byteLength(JSON.stringify(lower([rows[1], rows[3], rows[6]]))))
+  expect(hide(rows, ["a"])).toEqual(lower([user, other, u2, done]))
+  expect(hide(rows, ["other"])).toEqual(lower([user, rows[1], rows[3], u2, rows[6]]))
+  expect(hide(rows, ["a", "other"])).toEqual(lower([user, u2]))
+  expect(hide(rows, [])).toEqual(messages)
+  expect(withStepMeters(messages, rows)).toEqual(messages)
+  const partial = rows.slice(0, -1)
+  expect(eligible(partial).map((g) => g.id)).toEqual(["other"])
+  expect(hide(partial, ["a"])).toEqual(lower(partial))
+  expect(withStepMeters(lower(partial), partial)).toEqual(lower(partial))
+})
+
+test("duplicate launches or notices anywhere invalidate even a previously matched shell", () => {
+  const malformed = shellNotice("bad")
+  malformed.text = "malformed"
+  const running = shellStart("still-running")
+  running.content[0].state.status = "running"
+  for (const history of [
+    [shellStart(), shellNotice(), shellNotice("second")],
+    [shellNotice("prior"), shellStart(), shellNotice()],
+    [shellStart(), shellNotice(), malformed],
+    [shellStart(), malformed, shellNotice()],
+    [shellStart(), shellNotice(), shellStart("again")],
+    [shellStart(), shellNotice(), shellStart("again"), shellNotice("second")],
+    [running, shellStart(), shellNotice()],
+    [shellStart(), shellNotice(), launch("other", "unknown", { shellID: "sh_fixture" })],
+    [together(shellStart(), shellStart("again")), shellNotice()],
+    [batch(), shellNotice(), timeoutNotice(), shellNotice("late", "error", "sh_timeout")],
+  ]) {
+    const rows = [user, ...history]
+    expect(eligible(rows)).toEqual([])
+    expect(hide(rows, ["a", "again"])).toEqual(lower(rows))
+    expect(checkpointRecords(null, rows).map((r) => r.entry.messageIDs)).toEqual(rows.map((r) => [r.id]))
+  }
+  // Duplicate evidence in canonical history is enough even if only one copy is lowered.
+  const rows = [user, shellStart(), shellNotice()]
+  for (const duplicate of [shellNotice(), shellNotice("second"), shellStart(), shellStart("again")])
+    expect(groupsFor(lower(rows), [...rows, duplicate])).toEqual([])
+})
+
+test("unproven or mixed operations fail closed; child reports stay independent", () => {
+  for (const extra of [
+    childStart("child"),
+    launch("remote", "remote", {}, { background: true }),
+    launch("unknown", "shell", { status: "running" }),
+    launch("unknown", "shell", { status: "unknown" }),
+    launch("unknown", "shell", { background: true }),
+    shellStart("unknown", "sh_unknown"),
+  ]) {
+    const rows = [user, together(shellStart(), extra), shellNotice(), childNotice("report")]
+    const blocked = new Map()
+    const groups = groupsFor(lower(rows), rows, { blocked, accepted: new Set(["a"]) })
+    expect(groups.map((g) => g.id)).toEqual(["report"])
+    expect(["unsupported-operation", "unverified-shell-notice", "missing-shell-notice"]).toContain(
+      blocked.get(1),
+    )
+  }
+  for (const change of [
+    (r) => (r[1].error = { message: "failure" }),
+    (r) => (r[1].content[1].state.status = "running"),
+    (r) => (r[1].content[0].state.input.background = "invalid"),
+    (r) => (r[1].content[2].state.status = "error"),
+    (r) => (r[2].metadata.state = "running"),
+    (r) => (r[2].text = "truncated"),
+    (r) => (r[2].id = r[3].id),
+    (r) => (r[2].metadata.shellID = "other"),
+    (r) => (r[2].metadata.shellID = r[1].content[2].state.metadata.shellID = ""),
+    (r) => r.splice(1, 0, ...r.splice(2, 1)),
+  ]) {
+    const rows = [user, batch(), timeoutNotice(), shellNotice()]
+    change(rows)
+    expect(eligible(rows)).toEqual([])
+    expect(hide(rows, ["a"])).toEqual(lower(rows))
+  }
+})
+
+test("every lowered pair and delivery must be unique, complete and attributable to the batch", () => {
+  const rows = [user, batch(), timeoutNotice(), shellNotice()]
+  for (const change of [
+    (m) => m.splice(3, 1),
+    (m) => {
+      m[1].content.splice(1, 1)
+      m.splice(3, 1)
+    },
+    (m) => (m[1].content[1].id = m[3].content[0].id = "wrong"),
+    (m) => delete m[3].content[0].result,
+    (m) => delete m[1].content[1].input,
+    (m) => (m[3].content[0].name = "other"),
+    (m) => (m[1].content[1].name = "other"),
+    (m) => m[1].content.push(...m.splice(3, 1)[0].content),
+    (m) => m.push(m[3]),
+    (m) => m[3].content.push({ type: "text", text: "keep" }),
+  ]) {
+    const messages = lower(rows)
+    change(messages)
+    const blocked = new Map()
+    expect(groupsFor(messages, rows, { blocked })).toEqual([])
+    expect([...blocked]).toEqual([[1, "incomplete-pairs"]])
+  }
+  for (const change of [
+    (m) => m.splice(5, 1),
+    (m) => m.push(m[5]),
+    (m) => (m[5].content[0].text = "altered"),
+    (m) => (m[5].role = "system"),
+    (m) => m.splice(1, 0, ...m.splice(5, 1)),
+  ]) {
+    const messages = lower(rows)
+    change(messages)
+    const blocked = new Map()
+    expect(groupsFor(messages, rows, { blocked })).toEqual([])
+    expect(blocked.get(messages.findIndex((m) => m.id === "a"))).toBe("invalid-shell-delivery")
+  }
 })
 
 test("active, moved-to-background and uncorrelated shell jobs remain protected until terminal delivery", () => {
@@ -174,17 +321,75 @@ test("missing, duplicate or changed lowered messages, wrong call IDs, mixed and 
   const cm = lower(childRows)
   expect(groupsFor([...cm, cm.at(-1)], childRows)).toEqual([])
   expect(groupsFor([...cm.slice(0, -1), text("n", "changed")], childRows)).toEqual([])
-  const mixed = shellStart()
-  mixed.content.push({
-    type: "tool",
-    id: "other-call",
-    name: "shell",
-    state: { status: "completed", input: {} },
-  })
+  const foreground = together(shellStart(), launch("other", "shell"))
+  expect(eligible([user, foreground, shellNotice()]).map((g) => g.id)).toEqual(["a"])
+  const mixed = together(shellStart(), launch("other", "unsupported", { status: "running" }))
   expect(eligible([user, mixed, shellNotice()])).toEqual([])
   const failed = shellStart()
   failed.content[0].state.status = "error"
   expect(eligible([user, failed, shellNotice()])).toEqual([])
+})
+
+test("both acceptance paths archive all notices once; a stale exclusion cannot split the batch", () => {
+  const root = mkdtempSync(join(tmpdir(), "ocm-batch-test-"))
+  try {
+    const u2 = { id: "u2", type: "user", text: "intervening user" }
+    const rows = [user, batch(), timeoutNotice(), u2, shellNotice()]
+    const ids = ["a", "timeout-result", "n"]
+    const members = lower([rows[1], rows[2], rows[4]])
+    const size = Buffer.byteLength(JSON.stringify(members))
+    const event = (rs) => ({ model, messages: lower(rs) })
+    const store = new ContextStore(root)
+    const dir = join(root, session.id)
+    const read = (file) => JSON.parse(readFileSync(join(dir, file), "utf8"))
+    const edit = (exclude) => atomic(join(dir, "memory.json"), { ...read("memory.json"), exclude })
+    const prepare = (rs) => store.prepare(session, rs, event(rs), "primary").messages
+    prepare(rows.slice(0, -1))
+    expect(read("meter.json").breakdown.protectedByReason["missing-shell-notice"]).toBeGreaterThan(0)
+    expect(prepare(rows)).toEqual(lower(rows))
+    expect(read("index.jsonl")).toMatchObject({ id: "a", bytes: size, noticeCount: 2 })
+    expect(read("meter.json").breakdown.removableMessageBytes).toBe(
+      members.reduce((n, m) => n + Buffer.byteLength(JSON.stringify(m)), 0),
+    )
+    edit(["a"])
+    expect(prepare(rows)).toEqual(lower([user, u2]))
+    expect(read("meter.json").excludedMessageBytes).toBe(size)
+    expect(new ColdArchive(dir).entries.size).toBe(0)
+    const answer = { id: "ok", type: "assistant", model, time: { completed: 2 }, finish: "stop", content: [] }
+    const accepted = [...rows, answer]
+    store.finish(session, accepted)
+    const archive = new ColdArchive(dir)
+    expect([...archive.entries.values()].map((e) => e.messageIDs)).toEqual([ids])
+    const content = readFileSync(join(archive.blocks, "a.txt"), "utf8")
+    expect(content).toContain("echo foreground")
+    expect(content).toContain("SHELL_RESULT_timeout-result")
+    expect(content).toContain("SHELL_RESULT_n")
+    expect(content).not.toContain(u2.text)
+    expect(checkpointRecords(null, rows, archive.covered()).map((r) => r.entry.messageIDs)).toEqual([
+      ["u"],
+      ["u2"],
+    ])
+    // A conflicting delivery after acceptance makes the entire exclusion dormant.
+    const ambiguous = [...accepted, shellNotice("duplicate")]
+    expect(prepare(ambiguous)).toEqual(lower(ambiguous))
+    expect(read("meter.json").breakdown.protectedByReason["ambiguous-shell"]).toBeGreaterThan(0)
+    expect(read("meter.json").excludedMessageBytes).toBe(0)
+    expect(prepare(accepted)).toEqual(lower([user, u2, answer]))
+    edit([])
+    expect(prepare(accepted)).toEqual(lower(accepted))
+
+    // Native compaction archives the same canonical members without a primary edit,
+    // even if the request sent to the summarizer did not include those messages.
+    const other = { ...session, id: "ses_checkpoint" }
+    const marker = { id: "cp", type: "compaction", status: "running" }
+    store.prepare(other, [...rows, marker], event([user]), "compaction")
+    store.finish(other, [{ ...marker, status: "completed", summary: "checkpoint" }], true)
+    const cp = new ColdArchive(join(root, other.id))
+    expect([...cp.entries.values()].map((e) => e.messageIDs)).toEqual([["u"], ids, ["u2"]])
+    expect(readFileSync(join(cp.blocks, "a.txt"), "utf8")).toBe(content)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test("accepted operational exclusion survives new store, rollback, staged undo/redo and compaction boundaries", () => {

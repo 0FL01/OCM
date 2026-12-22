@@ -32,7 +32,7 @@ Python 3 with SQLite is optional for cross-session search.
 Install the server plugin from GitHub:
 
 ```sh
-opencode plugin add github:0FL01/OCM#v0.1.0
+opencode plugin add github:0FL01/OCM#v0.2.0
 ```
 
 OCM uses the native shell for file operations and text searches. It removes `write`, `edit`, `patch`, `glob`, `grep`, `cd`, `todowrite`, `generate_image`, `generate_video` and `websearch`. It keeps `read` for images and PDFs. MCP servers are unchanged.
@@ -40,7 +40,7 @@ OCM uses the native shell for file operations and text searches. It removes `wri
 For the **full shell-first profile**, use this instead (requires Node.js and npx):
 
 ```sh
-npx github:0FL01/OCM#v0.1.0 --apply
+npx github:0FL01/OCM#v0.2.0 --apply
 ```
 
 Omit `--apply` to preview. This adds the same plugin to your global config, selects Bash, disables the built-in browser, search providers and OpenAI prompt template, and configures compaction. It backs up an existing config before changing it. You can also merge [the profile](config/shell-first.jsonc) by hand.
@@ -59,12 +59,12 @@ Each session has a directory under `${XDG_STATE_HOME:-$HOME/.local/state}/openco
 
 | File | Contents |
 | --- | --- |
-| `index.jsonl` | Removable steps, sizes and previews |
+| `index.jsonl` | Removable steps, sizes, prefix offsets and previews |
 | `memory.json` | Excluded step IDs and working notes |
-| `meter.json` | Input usage, cache reads and limits |
+| `meter.json` | Input usage, cache reads, protected bytes and edit measurements |
 | `archive/blocks/` | Searchable text from accepted exclusions and completed compactions |
 
-The model edits `memory.json` through the shell. OCM checks the revision and applies valid changes to the next request. User messages and active operations cannot be excluded. There is no pruning schedule or separate summarization model.
+The model edits `memory.json` through the shell. OCM checks the revision and applies valid changes to the next request. Appending to notes preserves earlier fragments even with exclusions. A completed parallel shell step can be hidden together with all of its background results. User messages and active operations cannot be excluded. There is no pruning schedule or separate summarization model.
 
 Archives can contain prompts, commands and output. They are local files, not a security boundary. [Storage, permissions and recovery](docs/memory.md) · [Options and removal](docs/configuration.md)
 

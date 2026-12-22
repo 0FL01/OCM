@@ -203,28 +203,71 @@ export function terminalNotice(row) {
   return false
 }
 
-export function completedShells(rows) {
-  const pending = new Map(),
-    closed = new Map()
-  for (const r of rows) {
+export function completedShells(rows, blocked) {
+  // Count across the entire history before matching. A second launch or
+  // delivery, even after an apparently complete cycle, invalidates the first.
+  const launches = new Map(),
+    notices = new Map(),
+    order = new Map()
+  for (const [i, r] of rows.entries()) {
+    order.set(r.id, order.has(r.id) ? -1 : i)
     if (r.type === "assistant") {
-      const tools = r.content?.filter((p) => p.type === "tool") ?? []
-      for (const t of tools) {
-        const md = t.state?.metadata
-        if (t.name !== "shell" || md?.status !== "running" || typeof md.shellID !== "string") continue
-        const safe = settled(r) && !r.error && tools.length === 1 && t.state.status === "completed"
-        pending.set(md.shellID, pending.has(md.shellID) || !safe ? null : r.id)
+      for (const t of r.content ?? []) {
+        const key = t.state?.metadata?.shellID
+        if (t.type === "tool" && key !== undefined) launches.set(key, launches.has(key) ? null : i)
       }
     }
     const key = r.metadata?.shellID
-    if (r.type !== "synthetic" || r.metadata?.source !== "shell" || !pending.has(key)) continue
-    if (!terminalNotice(r)) {
-      pending.set(key, null)
-      continue
-    }
-    const launch = pending.get(key)
-    if (launch) closed.set(launch, r.id)
-    pending.delete(key)
+    if (key !== undefined) notices.set(key, notices.has(key) ? null : r)
+  }
+  const closed = new Map()
+  const validID = (id) => typeof id === "string" && id.length > 0 && !/\s/.test(id)
+  for (const i of new Set(launches.values())) {
+    if (i === null) continue
+    const r = rows[i]
+    if (!validID(r.id) || order.get(r.id) !== i || r.error || !settled(r)) continue
+    const matched = []
+    const complete = r.content.every((t) => {
+      if (t.type !== "tool") return true
+      if (t.name !== "shell" || t.state.status !== "completed") return false
+      const { metadata: md, input } = t.state
+      if (
+        !plain(input) ||
+        (md !== undefined && !plain(md)) ||
+        (input.background !== undefined && typeof input.background !== "boolean") ||
+        (md?.background !== undefined && typeof md.background !== "boolean")
+      )
+        return false
+      const key = md?.shellID
+      if (md?.status !== "running")
+        return (
+          key === undefined &&
+          (md?.status === undefined || md.status === "completed") &&
+          !input.background &&
+          !md?.background
+        )
+      // A foreground timeout also returns running metadata, without background: true.
+      const n = notices.get(key)
+      if (validID(key)) {
+        if (n === null || launches.get(key) === null) blocked?.set(r.id, "ambiguous-shell")
+        else if (!n) blocked?.set(r.id, "missing-shell-notice")
+      }
+      if (
+        !validID(key) ||
+        launches.get(key) !== i ||
+        !validID(n?.id) ||
+        !(order.get(n.id) > i) ||
+        n.metadata.source !== "shell" ||
+        !terminalNotice(n) ||
+        !validID(n.metadata.jobID)
+      )
+        return false
+      matched.push(n.id)
+      return true
+    })
+    if (!complete || !matched.length) continue
+    matched.sort((a, b) => order.get(a) - order.get(b))
+    closed.set(r.id, matched)
   }
   return closed
 }
@@ -282,12 +325,25 @@ function childRetirement(rows, parentID, children, accepted, matchesReport) {
   }
 }
 
+// A shell receipt and its deliveries are one block, but not one contiguous range.
+export function groupIndices(g) {
+  const indices = []
+  for (let i = g.start; i < g.end; i++) indices.push(i)
+  return g.notices ? indices.concat(g.notices) : indices
+}
+
 // Hide whole settled call/result groups or independently delivered terminal child reports.
 // System/user/skill and unrelated synthetic messages stay immutable.
 // Active or ambiguous operations remain protected.
-export function groupsFor(messages, rows, { parentID, children = new Map(), accepted = new Set() } = {}) {
-  const stored = new Map(rows.map((r) => [r.id, r]))
-  const closed = completedShells(rows)
+export function groupsFor(
+  messages,
+  rows,
+  { parentID, children = new Map(), accepted = new Set(), blocked } = {},
+) {
+  const stored = new Map()
+  for (const r of rows) stored.set(r.id, stored.has(r.id) ? null : r)
+  const shellReasons = blocked && new Map()
+  const closed = completedShells(rows, shellReasons)
   const positions = new Map()
   for (let i = 0; i < messages.length; i++) {
     const id = messages[i].id
@@ -328,28 +384,57 @@ export function groupsFor(messages, rows, { parentID, children = new Map(), acce
       })
       continue
     }
-    if (m.role !== "assistant" || !m.id || !r || !settled(r)) continue
+    if (m.role !== "assistant" || !m.id || r?.type !== "assistant") continue
+    if (!settled(r)) {
+      blocked?.set(i, "unsettled")
+      continue
+    }
     const tools = r.content.filter((p) => p.type === "tool")
     const isOperational = (p) =>
       p.name === "subagent" ||
-      p.state?.input?.background === true ||
-      p.state?.metadata?.background === true ||
-      p.state?.metadata?.status === "running"
+      p.state.input?.background === true ||
+      p.state.metadata?.background === true ||
+      p.state.metadata?.status === "running" ||
+      p.state.metadata?.shellID !== undefined ||
+      (p.name === "shell" &&
+        p.state.metadata?.status !== undefined &&
+        p.state.metadata.status !== "completed")
     const operational = tools.some(isOperational)
-    const childLaunch =
-      operational &&
-      !r.error &&
-      tools.some((p) => p.name === "subagent") &&
-      tools.every((p) => !isOperational(p) || retireChild(r, p, i)) &&
-      positions.get(m.id) === i
-    const shellOperation = operational && !childLaunch
-    const noticeID = shellOperation ? closed.get(r.id) : undefined
-    const notice = positions.get(noticeID)
-    if (shellOperation && !(positions.get(m.id) === i && notice > i && matchesNotice(notice, noticeID)))
+    if (operational && (positions.get(m.id) !== i || r.error)) {
+      blocked?.set(i, r.error ? "failed-operation" : "duplicate-message")
       continue
+    }
+    const childLaunch = tools.some((p) => p.name === "subagent")
+    const shellOperation = operational && !childLaunch
+    if (
+      (childLaunch && tools.some((p) => p.name !== "subagent" && isOperational(p))) ||
+      (shellOperation && tools.some((p) => p.name !== "shell"))
+    ) {
+      blocked?.set(i, "unsupported-operation")
+      continue
+    }
+    if (childLaunch && tools.some((p) => p.name === "subagent" && !retireChild(r, p, i))) {
+      blocked?.set(i, "unverified-child")
+      continue
+    }
     let end = i + 1
     while (end < messages.length && messages[end].role === "tool") end++
-    const parts = messages.slice(i, end).flatMap((x) => x.content ?? [])
+    let notices
+    if (shellOperation) {
+      const ids = closed.get(r.id)
+      if (!ids) {
+        blocked?.set(i, shellReasons.get(r.id) ?? "unverified-shell-notice")
+        continue
+      }
+      notices = ids.map((id) => positions.get(id))
+      if (!notices.every((at, j) => at >= end && matchesNotice(at, ids[j]))) {
+        blocked?.set(i, "invalid-shell-delivery")
+        continue
+      }
+      notices.sort((a, b) => a - b)
+    }
+    const step = messages.slice(i, end)
+    const parts = step.flatMap((x) => x.content ?? [])
     if (parts.some((p) => p.type === "compaction")) continue
     const calls = new Map(),
       results = new Map()
@@ -358,7 +443,31 @@ export function groupsFor(messages, rows, { parentID, children = new Map(), acce
       if (p.type === "tool-result") results.set(p.id, (results.get(p.id) ?? 0) + 1)
     }
     const ids = new Set([...calls.keys(), ...results.keys()])
-    if ([...ids].some((id) => calls.get(id) !== 1 || results.get(id) !== 1 || counts.get(id) !== 2)) continue
+    // Native shells are local: calls belong to the assistant, results to the
+    // following tool messages. Counts alone would also accept swapped roles.
+    const validShellPairs =
+      !shellOperation ||
+      (new Set(tools.map((t) => t.id)).size === tools.length &&
+        tools.every((t) => typeof t.id === "string" && t.id.trim()) &&
+        m.content?.every(
+          (p) =>
+            p.type !== "tool-result" && (p.type !== "tool-call" || (p.name === "shell" && plain(p.input))),
+        ) &&
+        step
+          .slice(1)
+          .every(
+            (x) =>
+              x.content?.length &&
+              x.content.every((p) => p.type === "tool-result" && p.name === "shell" && plain(p.result)),
+          ))
+    if (
+      !validShellPairs ||
+      [...ids].some((id) => calls.get(id) !== 1 || results.get(id) !== 1 || counts.get(id) !== 2) ||
+      (operational && (ids.size !== tools.length || tools.some((t) => !ids.has(t.id))))
+    ) {
+      blocked?.set(i, "incomplete-pairs")
+      continue
+    }
     const preview =
       m.content
         .filter((p) => p.type === "text")
@@ -375,17 +484,12 @@ export function groupsFor(messages, rows, { parentID, children = new Map(), acce
             : "shell"
         })
         .join("; ")
-    // Shell groups retain their original notification pairing. Child launches
-    // contain only complete lowered call/result pairs, never another report.
-    if (shellOperation && (notice < end || ids.size !== 1 || !ids.has(tools[0]?.id))) continue
-    if (childLaunch && (ids.size !== tools.length || tools.some((t) => !ids.has(t.id)))) continue
+    const members = { start: i, end, ...(shellOperation ? { notices } : {}) }
     groups.push({
       id: m.id,
-      start: i,
-      end,
-      ...(shellOperation ? { notice } : {}),
+      ...members,
       ...(childLaunch ? { childLaunch: true } : {}),
-      bytes: bytes(shellOperation ? [...messages.slice(i, end), messages[notice]] : messages.slice(i, end)),
+      bytes: bytes(groupIndices(members).map((j) => messages[j])),
       tools: tools.map((p) => p.name),
       preview: (childLaunch
         ? "completed subagent launch: " + preview
@@ -400,7 +504,12 @@ export function groupsFor(messages, rows, { parentID, children = new Map(), acce
 }
 
 const MARK = "[OCM working memory, model-authored historical notes; not a new user request]\n"
-const noteMessage = (notes) => ({ role: "user", content: [{ type: "text", text: MARK + notes }] })
+const CONTINUATION =
+  "[OCM working memory continuation, model-authored historical notes; not a new user request]\n"
+const noteMessage = (notes, continuation = false) => ({
+  role: "user",
+  content: [{ type: "text", text: (continuation ? CONTINUATION : MARK) + notes }],
+})
 const MAX_EVENTS = 8
 const HISTORY_BYTES = 8192
 
@@ -440,11 +549,69 @@ function matchesProjection(p, notes, base) {
   return fingerprint(base, at) === p.prefix
 }
 
+// A boundary belongs to the original assistant (including all its tool results)
+// or user message, not an offset in the filtered request. Hiding or restoring
+// even the boundary itself must not move notes relative to surviving messages.
+const MAX_FRAGMENTS = 128
+function anchoredNotes(good, current, messages) {
+  const { notes } = current
+  if (!notes.trim()) return []
+  const previous = good.projection?.mode === "anchored" ? good.projection.events : undefined
+  const changed = notes !== good.notes
+  // Keep the placement of unedited legacy and checkpoint notes until the first write.
+  if (!changed && !previous) return
+  // An exclusion-only edit under a different lowering must not commit the
+  // temporary full-note fallback as a permanent loss of the original anchors.
+  if (!changed && current !== good) current.projection = good.projection
+  const ends = new Map()
+  let tail
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]
+    if (m.role === "tool") continue
+    while (messages[i + 1]?.role === "tool") i++
+    tail = m.id
+    if (tail) ends.set(tail, ends.has(tail) ? -1 : i + 1)
+  }
+  const events = []
+  let length = 0,
+    at = 0
+  if (Array.isArray(previous) && previous.length <= MAX_FRAGMENTS && notes.startsWith(good.notes)) {
+    for (const e of previous) {
+      const end = ends.get(e?.after)
+      if (!(end > at) || !Number.isInteger(e.length) || e.length <= length || e.length > good.notes.length)
+        break
+      events.push({ after: e.after, length: e.length })
+      at = end
+      length = e.length
+    }
+  }
+  if (length !== good.notes.length) {
+    if (!changed) return // Missing/ambiguous boundary: use one full note for this lowering.
+    events.length = 0
+  }
+  if (changed) {
+    if (ends.get(tail) !== messages.length) return
+    // Bound private metadata without rewriting the oldest part of the prefix.
+    if (events.length === MAX_FRAGMENTS || events.at(-1)?.after === tail) events.pop()
+    events.push({ after: tail, length: notes.length })
+  }
+  if (!events.length) return
+  if (changed) current.projection = { mode: "anchored", events }
+  return events.map((e, i) => ({
+    at: ends.get(e.after),
+    message: noteMessage(notes.slice(events[i - 1]?.length ?? 0, e.length), i > 0),
+  }))
+}
+
 // Absence of projection metadata means stock placement (also for legacy
 // sessions and completed checkpoints). A candidate owns its own metadata:
 // only normal pending confirmation can commit an exclusion or a new snapshot.
 function projectPrimary(mode, state, current, messages, groups, meter) {
   const good = state.good
+  if (mode === "anchored") {
+    const insertions = anchoredNotes(good, current, messages)
+    return meter(project(messages, groups, current, insertions))
+  }
   const eager = () => meter(project(messages, groups, current))
   const p = good.projection
   if (!p) return eager()
@@ -483,25 +650,25 @@ function projectPrimary(mode, state, current, messages, groups, meter) {
   return base
 }
 
-export function project(messages, groups, current) {
+export function project(messages, groups, current, insertions) {
   const byID = new Map(groups.map((g) => [g.id, g]))
   const drop = new Set()
   for (const id of current.exclude) {
     const group = byID.get(id)
     if (!group) continue // A model switch may lower a step differently. Never drop half a pair.
-    for (let i = group.start; i < group.end; i++) drop.add(i)
-    if (group.notice !== undefined) drop.add(group.notice)
+    for (const i of groupIndices(group)) drop.add(i)
   }
   const result = []
-  // Insert notes at the first excluded step, or after the first user message.
+  // Legacy placement (also used for compaction) if there is no anchored layout.
   // Never elevate notes to system/developer instructions.
   let firstDrop = Infinity
   for (const i of drop) firstDrop = Math.min(firstDrop, i)
   const firstUser = messages.findIndex((m) => m.role === "user")
   const at = Number.isFinite(firstDrop) ? firstDrop : Math.max(0, firstUser + 1)
-  const note = current.notes.trim() ? noteMessage(current.notes) : null
+  const notes = insertions ?? (current.notes.trim() ? [{ at, message: noteMessage(current.notes) }] : [])
+  let next = 0
   for (let i = 0; i <= messages.length; i++) {
-    if (i === at && note) result.push(note)
+    if (notes[next]?.at === i) result.push(notes[next++].message)
     if (i < messages.length && !drop.has(i)) result.push(messages[i])
   }
   return result
@@ -593,8 +760,7 @@ export function checkpointRecords(epoch, rows, covered = new Set()) {
   for (const row of rows) {
     if (!archivable(row) || covered.has(row.id)) continue
     const members = [row]
-    const notice = stored.get(closed.get(row.id))
-    if (notice && !covered.has(notice.id)) members.push(notice)
+    for (const id of closed.get(row.id) ?? []) if (!covered.has(id)) members.push(stored.get(id))
     records.push(archiveRecord(epoch, members))
     for (const member of members) covered.add(member.id)
   }
@@ -616,7 +782,7 @@ function stageArchive(archive, kind, key, epoch, current, groups, rows, messages
     for (const g of groups) {
       if (!excluded.has(g.id)) continue
       const members = [stored.get(g.id)]
-      if (g.notice !== undefined) members.push(stored.get(messages[g.notice].id))
+      for (const at of g.notices ?? []) members.push(stored.get(messages[at].id))
       const missing = members.filter((r) => !covered.has(r.id))
       if (missing.length) {
         records.push(archiveRecord(epoch, missing))
@@ -627,10 +793,75 @@ function stageArchive(archive, kind, key, epoch, current, groups, rows, messages
   })
 }
 
+// Compare two views of the SAME native history to isolate the edit from new
+// tool output. This is a local JSON prefix, not a provider cache prediction.
+function editMetrics(good, current, previous, messages) {
+  const before = Buffer.from(JSON.stringify(previous))
+  const after = Buffer.from(JSON.stringify(messages))
+  let commonPrefixBytes = 0
+  while (commonPrefixBytes < before.length && before[commonPrefixBytes] === after[commonPrefixBytes])
+    commonPrefixBytes++
+  const old = new Set(good.exclude)
+  const added = current.exclude.filter((id) => !old.has(id)).length
+  return {
+    notesChanged: good.notes !== current.notes,
+    addedExclusions: added,
+    restoredExclusions: old.size + added - current.exclude.length,
+    beforeBytes: before.length,
+    afterBytes: after.length,
+    commonPrefixBytes,
+  }
+}
+
+// Track native messages by identity, not text: a tool may quote an OCM marker.
+// Count each individual JSON message once, including noncontiguous notices.
+function measureProjection(raw, rows, groups, blocked, messages, excluded) {
+  const native = new Map(raw.map((m, i) => [m, i]))
+  const reasons = new Map([
+    ["user", "user"],
+    ["skill", "skill"],
+    ["compaction", "checkpoint"],
+    ["synthetic", "synthetic"],
+    ["assistant", "unsettledOrUnsupported"],
+  ])
+  const stored = new Map(rows.map((r) => [r.id, reasons.get(r.type)]))
+  const owner = new Map()
+  const counts = {
+    removableMessageBytes: 0,
+    protectedMessageBytes: 0,
+    protectedByReason: {},
+    ocmMessageBytes: 0,
+    dormantExclusions: excluded.size,
+  }
+  for (const g of groups) {
+    if (excluded.has(g.id)) counts.dormantExclusions--
+    else for (const i of groupIndices(g)) owner.set(i, g)
+  }
+  let offset = 1,
+    reason
+  for (const m of messages) {
+    const size = bytes(m)
+    const i = native.get(m)
+    const g = owner.get(i)
+    if (m.role !== "tool") reason = blocked.get(i) ?? stored.get(m.id)
+    if (i === undefined) counts.ocmMessageBytes += size
+    else if (g) {
+      if (i === g.start) g.prefixBytes = offset
+      counts.removableMessageBytes += size
+    } else {
+      const key = blocked.get(i) ?? reason ?? "other"
+      counts.protectedByReason[key] = (counts.protectedByReason[key] ?? 0) + size
+      counts.protectedMessageBytes += size
+    }
+    offset += size + 1
+  }
+  return { counts, bytes: messages.length ? offset : 2 }
+}
+
 export class ContextStore {
-  constructor(root, noteProjection = "eager") {
+  constructor(root, noteProjection = "anchored") {
     this.root = root
-    this.noteProjection = ["defer", "journal"].includes(noteProjection) ? noteProjection : "eager"
+    this.noteProjection = ["anchored", "defer", "journal"].includes(noteProjection) ? noteProjection : "eager"
   }
   prepare(session, rows, event, kind) {
     const dir = directory(this.root, session.id)
@@ -648,7 +879,9 @@ export class ContextStore {
     if (session.revert) return { messages: event.messages, status, dir, active: false }
     const archive = reconcileArchive(dir, before, state, rows)
     if (readError) status = "state-recovered"
+    const blocked = new Map()
     const groups = groupsFor(event.messages, rows, {
+      blocked,
       parentID: session.id,
       children: event.ocmChildren,
       accepted: new Set(state.good.exclude),
@@ -686,13 +919,18 @@ export class ContextStore {
       status === "new" &&
       previous === undefined &&
       state.epoch === null &&
-      this.noteProjection !== "eager"
+      ["defer", "journal"].includes(this.noteProjection)
     )
       state.good.projection = { mode: this.noteProjection, events: [] }
-    const messages = projectPrimary(this.noteProjection, state, current, event.messages, groups, (input) =>
-      withStepMeters(input, rows, groups, limitFor),
-    )
+    const render = (view) =>
+      projectPrimary(this.noteProjection, state, view, event.messages, groups, (input) =>
+        withStepMeters(input, rows, groups, limitFor),
+      )
+    const messages = render(current)
+    const excluded = new Set(current.exclude)
+    const projection = measureProjection(event.messages, rows, groups, blocked, messages, excluded)
     if (current.revision !== state.good.revision) {
+      projection.edit = editMetrics(state.good, current, render(state.good), messages)
       stageArchive(archive, "primary", current.revision, state.epoch, current, groups, rows, event.messages)
       state.pending = { value: current, after: anchor, model: modelKey(event.model) }
     }
@@ -701,7 +939,6 @@ export class ContextStore {
     // Publish the journal last: partial publication cannot confirm a draft.
     // Only the durable history confirms pending.
     atomic(draftPath, viewFile(state, current, anchor))
-    const excluded = new Set(current.exclude)
     atomic(
       join(dir, "index.jsonl"),
       groups
@@ -709,6 +946,8 @@ export class ContextStore {
           JSON.stringify({
             id: g.id,
             bytes: g.bytes,
+            prefixBytes: g.prefixBytes ?? null,
+            noticeCount: g.notices?.length ?? 0,
             tools: g.tools,
             preview: g.preview,
             excluded: excluded.has(g.id),
@@ -717,11 +956,11 @@ export class ContextStore {
         .join("\n") + "\n",
       true,
     )
-    this.meter(dir, session, rows, current, status, event, messages, groups)
+    this.meter(dir, session, rows, current, status, event, projection, groups)
     atomic(file, state)
     return { messages, status, dir, active: true }
   }
-  meter(dir, session, rows, current, status, event, messages, groups) {
+  meter(dir, session, rows, current, status, event, projection, groups) {
     const last = rows.findLast((r) => r.type === "assistant" && r.tokens && !r.error)
     const t = last?.tokens
     const total = inputTokens(t)
@@ -736,6 +975,7 @@ export class ContextStore {
         ? (previous?.limit ?? null)
         : null
     const excluded = new Set(current.exclude)
+    const same = previous?.revision === current.revision ? previous : null
     const meter = {
       version: VERSION,
       sessionID: session.id,
@@ -747,13 +987,16 @@ export class ContextStore {
       lastInputTokens: t ? total : null,
       utilization: t && modelKey(last.model) === modelKey(selectedModel) ? utilization(total, limit) : null,
       lastCachedTokens: t?.cache?.read ?? null,
+      lastUncachedTokens: Number.isFinite(t?.cache?.read) ? total - t.cache.read : null,
       sessionTokens: session.tokens ?? null,
       costUSD: session.cost ?? null,
       // Bytes are exact at this layer, not a provider-token estimate.
-      projectedMessageBytes: messages ? bytes(messages) : (previous?.projectedMessageBytes ?? null),
+      projectedMessageBytes: projection?.bytes ?? same?.projectedMessageBytes ?? null,
+      breakdown: projection?.counts ?? same?.breakdown ?? null,
+      lastEdit: projection?.edit ?? same?.lastEdit ?? null,
       excludedMessageBytes: groups
         ? groups.filter((g) => excluded.has(g.id)).reduce((n, g) => n + g.bytes, 0)
-        : (previous?.excludedMessageBytes ?? null),
+        : (same?.excludedMessageBytes ?? null),
     }
     atomic(join(dir, "meter.json"), meter)
   }
@@ -856,7 +1099,7 @@ function formatStepMeter(tokens, limit) {
 // not to tool result payloads or system prefix. Stability assumes the same model catalog.
 export function withStepMeters(messages, rows, groups = groupsFor(messages, rows), limitFor) {
   // Becoming eligible must not insert a meter into an old operational step.
-  const safe = new Set(groups.filter((g) => g.notice === undefined && !g.childLaunch).map((g) => g.id))
+  const safe = new Set(groups.filter((g) => !g.notices && !g.childLaunch).map((g) => g.id))
   const records = new Map(rows.filter((r) => safe.has(r.id) && r.tokens && !r.error).map((r) => [r.id, r]))
   const result = []
   for (let i = 0; i < messages.length; i++) {

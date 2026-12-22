@@ -224,6 +224,7 @@ describe("OCM projection", () => {
     const lowered = [messages[0], text("ok", "assistant", "ok")]
     store.prepare(session, r2, evt(lowered), "primary")
     expect(read(session, "memory.json").exclude).toEqual(["a"])
+    expect(read(session, "meter.json").breakdown.dormantExclusions).toBe(1)
     edit(session, (d) => (d.notes = "new notes"))
     const p = store.prepare(session, r2, evt(lowered), "primary")
     expect(p.status).not.toBe("draft-rejected")
@@ -529,4 +530,172 @@ test("journal bounds snapshot count and repeated marked UTF-8 bytes, not the lat
   t.change(large)
   t.complete()
   expect(notesOf(t.change(large + "!"))).toEqual([large + "!"])
+})
+
+const continuation =
+  "[OCM working memory continuation, model-authored historical notes; not a new user request]\n"
+const fragments = (ms) =>
+  ms
+    .filter((m) => !m.id && m.role === "user" && m.content[0].text.startsWith("[OCM working memory"))
+    .map((m) => m.content[0].text)
+
+test("default: an append with existing exclusions preserves the entire metered prefix across restart", () => {
+  const t = trial()
+  t.complete()
+  const first = t.change("alpha", ["a"])
+  expect(first.at(-2).content[0].text).toContain("OCM prev")
+  expect(first.at(-1).content[0].text).toBe(mark + "alpha")
+  const next = t.complete()
+  expect(next.slice(0, first.length)).toEqual(first)
+  const append = t.change("alpha\nβ 🚀", ["a"])
+  expect(append.slice(0, -1)).toEqual(next)
+  expect(fragments(append)).toEqual([mark + "alpha", continuation + "\nβ 🚀"])
+  const accepted = t.complete()
+  expect(accepted.slice(0, append.length)).toEqual(append)
+  expect(contains(accepted, "OLD_SENTINEL")).toBe(false)
+  expect(read(session, "memory.json").notes).toBe("alpha\nβ 🚀")
+  const rewritten = t.change("unrelated", ["a"])
+  expect(rewritten.slice(0, first.length - 1)).toEqual(first.slice(0, -1))
+  expect(fragments(rewritten)).toEqual([mark + "unrelated"])
+  expect(contains(rewritten, "alpha")).toBe(false)
+  expect(store.reject(session.id)).toBe(true)
+  expect(t.prepare()).toMatchObject({ status: "provider-rejected", messages: accepted })
+  t.change("short", ["a"])
+  expect(fragments(t.prepare().messages)).toEqual(fragments(accepted))
+  expect(fragments(t.change("", ["a"]))).toEqual([])
+  expect(fragments(t.complete())).toEqual([])
+})
+
+test("hiding and restoring a note boundary and earlier steps keeps notes in chronological order", () => {
+  const t = trial()
+  t.complete() // step2
+  t.change("one", ["a"])
+  const next = t.complete() // step3
+  const edit = t.change("one two", ["a", "step2"])
+  expect(edit[1].content[0].text).toBe(mark + "one")
+  expect(edit[2].id).toBe("step3")
+  expect(edit.at(-1).content[0].text).toBe(continuation + " two")
+  t.complete()
+  const restored = t.change("one two", ["a"])
+  expect(restored.slice(0, next.length)).toEqual(next)
+  t.complete()
+  const all = t.change("one two")
+  expect(all.slice(0, t.baseline.length)).toEqual(t.baseline)
+  expect(all.slice(t.baseline.length, t.baseline.length + next.length - 1)).toEqual(next.slice(1))
+  expect(fragments(t.complete())).toEqual([mark + "one", continuation + " two"])
+})
+
+test("legacy sessions switch on note edit; missing or duplicate boundaries fall back without losing memory", () => {
+  const t = trial("eager")
+  t.change("old", ["a"])
+  const stock = t.complete()
+  const prepare = (raw = t.raw) => t.prepare(raw, "anchored").messages
+  expect(prepare()).toEqual(stock)
+  edit(session, (d) => (d.notes = "migrated"))
+  const candidate = prepare()
+  expect(candidate.at(-1).content[0].text).toBe(mark + "migrated")
+  t.history.push(assistant("ack", [{}]))
+  t.raw.push(call("ack", "ack"), result("ack", "evidence"))
+  const committed = prepare()
+  expect(committed.slice(0, candidate.length)).toEqual(candidate)
+  for (const raw of [t.raw.slice(0, 3), [...t.raw, t.raw[3]]]) {
+    expect(fragments(prepare(raw))).toEqual([mark + "migrated"])
+  }
+  expect(prepare()).toEqual(committed)
+  expect(t.prepare(t.raw, "eager").messages[1].content[0].text).toBe(mark + "migrated")
+})
+
+test("checkpoint consumes one current note; after a checkpoint the next edit is anchored again", () => {
+  const t = trial()
+  t.change("first", ["a"])
+  t.complete()
+  t.change("first second", ["a"])
+  const accepted = t.complete()
+  const marker = { type: "compaction", id: "summary", status: "running" }
+  const compact = () => store.prepare(session, [...t.history, marker], evt(t.raw), "compaction")
+  expect(fragments(compact().messages)).toEqual([mark + "first second"])
+  store.finish(session, [...t.history, { ...marker, status: "failed" }], true)
+  expect(t.prepare().messages).toEqual(accepted)
+  compact()
+  t.history.splice(0, t.history.length, { ...marker, status: "completed" })
+  t.raw.splice(0, t.raw.length, text("summary", "user", "checkpoint"), text("u2", "user", "next"))
+  expect(fragments(t.prepare().messages)).toEqual([mark + "first second"])
+  expect(t.change("after").at(-1).content[0].text).toBe(mark + "after")
+})
+
+test("meter distinguishes native, removable and injected messages and isolates the local cost of an edit", () => {
+  const t = trial()
+  const size = (obj) => Buffer.byteLength(JSON.stringify(obj))
+  const meter = () => read(session, "meter.json")
+  const index = () => readFileSync(file(session, "index.jsonl"), "utf8").trim().split("\n").map(JSON.parse)
+  expect(meter()).toMatchObject({
+    projectedMessageBytes: size(t.baseline),
+    lastUncachedTokens: 123,
+    lastEdit: null,
+    breakdown: {
+      removableMessageBytes: size(messages[1]) + size(messages[2]),
+      protectedMessageBytes: size(messages[0]),
+      protectedByReason: { user: size(messages[0]) },
+      ocmMessageBytes: size(t.baseline.at(-1)),
+      dormantExclusions: 0,
+    },
+  })
+  expect(index()[0]).toMatchObject({ prefixBytes: size(messages[0]) + 2, noticeCount: 0 })
+  const first = t.change("Данные 🧪", ["a"])
+  expect(index()[0].prefixBytes).toBeNull()
+  expect(meter().lastEdit).toMatchObject({
+    beforeBytes: size(t.baseline),
+    afterBytes: size(first),
+    addedExclusions: 1,
+    restoredExclusions: 0,
+    notesChanged: true,
+  })
+  const accepted = t.complete()
+  expect(meter().lastEdit.afterBytes).toBe(size(first))
+  const second = t.change("Данные 🧪\nnew", ["a"])
+  expect(meter().lastEdit).toEqual({
+    beforeBytes: size(accepted),
+    afterBytes: size(second),
+    commonPrefixBytes: size(accepted) - 1,
+    addedExclusions: 0,
+    restoredExclusions: 0,
+    notesChanged: true,
+  })
+  t.complete()
+  t.change("Данные 🧪\nnew")
+  expect(meter().lastEdit).toMatchObject({ addedExclusions: 0, restoredExclusions: 1, notesChanged: false })
+  expect(JSON.stringify(meter())).not.toContain("Данные")
+  expect(JSON.stringify(meter())).not.toContain("OLD_SENTINEL")
+})
+
+test("a bounded append journal coalesces only the last fragment and never repeats prior note content", () => {
+  const t = trial()
+  let notes = ""
+  let first
+  for (let i = 0; i < 130; i++) {
+    notes += ` ${i}🚀`
+    const view = t.change(notes, ["a"])
+    first ??= view
+    expect(view.slice(0, first.length)).toEqual(first)
+    t.complete()
+  }
+  const parts = fragments(t.prepare().messages)
+  expect(parts).toHaveLength(128)
+  expect(parts.map((part, i) => part.slice((i ? continuation : mark).length)).join("")).toBe(notes)
+})
+
+test("an exclusion-only edit with a temporarily absent boundary keeps both original anchors", () => {
+  const t = trial()
+  t.change("alpha")
+  t.complete()
+  t.change("alpha plus")
+  const original = t.complete() // unrelated step3 follows the continuation
+  const shorter = [t.raw[0], ...t.raw.slice(3)]
+  expect(fragments(t.prepare(shorter).messages)).toEqual([mark + "alpha plus"])
+  edit(session, (d) => (d.exclude = ["step3"]))
+  expect(fragments(t.prepare(shorter).messages)).toEqual([mark + "alpha plus"])
+  const resumed = t.complete()
+  expect(fragments(resumed)).toEqual([mark + "alpha", continuation + " plus"])
+  expect(resumed.some((m) => m.id === "step3")).toBe(false)
+  expect(t.change("alpha plus").slice(0, original.length)).toEqual(original)
 })
