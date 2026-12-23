@@ -1,8 +1,10 @@
 import {
   constants as C,
   closeSync,
+  copyFileSync,
   fstatSync,
   lstatSync,
+  linkSync,
   mkdirSync,
   openSync,
   readSync,
@@ -14,9 +16,11 @@ import { createHash, randomUUID } from "node:crypto"
 import { join } from "node:path"
 import { archivable, archiveRecord, ColdArchive } from "./ocm-archive.js"
 
-const MAX_DRAFT = 512 * 1024
-const MAX_STATE = 4 * 1024 * 1024
-const MAX_NOTES = 64 * 1024
+// Resource fuses for a single JSON parse, not a pruning threshold. Leave room
+// for a second revision and a checkpoint. Only explicit edits grow the journal.
+const MiB = 1024 * 1024
+const MAX_DRAFT = 64 * MiB
+const MAX_STATE = 3 * MAX_DRAFT + MiB
 const VERSION = 1
 export const sessionID = (id) => typeof id === "string" && /^ses_[a-zA-Z0-9_-]{1,160}$/.test(id)
 const plain = (x) => x !== null && typeof x === "object" && !Array.isArray(x)
@@ -28,6 +32,13 @@ export const enabledFor = (config, session) =>
   config.enabled === true && (!session.parentID || config.subagents === true)
 export const epochOf = (rows) =>
   rows.findLast((r) => r.type === "compaction" && r.status === "completed")?.id ?? null
+const retryPlaceholder = (r) =>
+  r?.type === "assistant" &&
+  r.retry?.attempt > 0 &&
+  r.time?.completed == null &&
+  !r.finish &&
+  !r.error &&
+  r.content?.length === 0
 const historyTail = (rows) =>
   rows.findLast((r) => r.type !== "compaction" || r.status === "completed")?.id ?? null
 const settled = (r) =>
@@ -35,12 +46,16 @@ const settled = (r) =>
   r.time?.completed != null &&
   r.content?.every((p) => p.type !== "tool" || ["completed", "error"].includes(p.state?.status))
 
-function readJSON(file, limit) {
+function problem(code, size) {
+  return Object.assign(new Error(code), { code, size })
+}
+function readText(file, limit) {
   let fd
   try {
     fd = openSync(file, C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK)
     const stat = fstatSync(fd)
-    if (!stat.isFile() || stat.size > limit) throw new Error("not a bounded regular file")
+    if (!stat.isFile()) throw problem("not-regular")
+    if (stat.size > limit) throw problem("too-large", stat.size)
     const buf = Buffer.alloc(Math.min(limit + 1, stat.size + 1))
     let used = 0
     while (used < buf.length) {
@@ -48,8 +63,8 @@ function readJSON(file, limit) {
       if (!n) break
       used += n
     }
-    if (used > limit || used > stat.size) throw new Error("file changed while reading")
-    return JSON.parse(buf.subarray(0, used).toString("utf8"))
+    if (used !== stat.size) throw problem("changed-during-read")
+    return buf.subarray(0, used).toString("utf8")
   } catch (e) {
     if (e.code === "ENOENT") return undefined
     throw e
@@ -58,10 +73,22 @@ function readJSON(file, limit) {
   }
 }
 
-export function atomic(file, value, raw = false) {
+function readJSON(file, limit) {
+  const text = readText(file, limit)
+  return text === undefined ? undefined : JSON.parse(text)
+}
+
+function encode(value, limit) {
+  const text = JSON.stringify(value) + "\n"
+  if (bytes(text) > limit) throw problem("too-large", bytes(text))
+  return text
+}
+
+export function atomic(file, value, raw = false, beforePublish) {
   const temp = file + "." + revision() + ".tmp"
   try {
-    writeFileSync(temp, raw ? value : JSON.stringify(value, null, 2) + "\n", { mode: 0o600, flag: "wx" })
+    writeFileSync(temp, raw ? value : encode(value, MAX_STATE), { mode: 0o600, flag: "wx" })
+    beforePublish?.()
     renameSync(temp, file)
   } finally {
     rmSync(temp, { force: true })
@@ -95,8 +122,7 @@ const validValue = (v) =>
   Array.isArray(v.exclude) &&
   v.exclude.every((x) => typeof x === "string") &&
   new Set(v.exclude).size === v.exclude.length &&
-  typeof v.notes === "string" &&
-  bytes(v.notes) <= MAX_NOTES
+  typeof v.notes === "string"
 
 function validState(s, id) {
   return (
@@ -109,6 +135,11 @@ function validState(s, id) {
       (plain(s.view) &&
         typeof s.view.revision === "string" &&
         (s.view.anchor === null || typeof s.view.anchor === "string") &&
+        (s.view.index === undefined ||
+          (plain(s.view.index) &&
+            Number.isSafeInteger(s.view.index.bytes) &&
+            s.view.index.bytes >= 0 &&
+            typeof s.view.index.digest === "string")) &&
         Array.isArray(s.view.eligible) &&
         s.view.eligible.every((x) => typeof x === "string"))) &&
     (s.pending === null ||
@@ -122,7 +153,7 @@ function validState(s, id) {
 }
 
 // Reconcile against durable history, not the arrival order of asynchronous events.
-export function reconcile(s, session, rows) {
+export function reconcile(s, session, rows, retryModel) {
   if (!validState(s, session.id)) return { state: fresh(session.id, rows), status: "new" }
   if (session.revert) return { state: s, status: "revert-staged" }
   const epoch = epochOf(rows)
@@ -132,12 +163,16 @@ export function reconcile(s, session, rows) {
     const carry = s.compaction?.id === epoch ? s.compaction.value.notes : ""
     const next = fresh(session.id, rows)
     next.good.notes = carry
-    return { state: next, status: carry ? "checkpoint" : "epoch-reset" }
+    return { state: next, status: s.compaction?.id === epoch ? "checkpoint" : "epoch-reset" }
   }
   const rowIDs = new Set(rows.map((r) => r.id))
   const contains = (id) => id === null || rowIDs.has(id)
   if (!contains(s.good.anchor) || s.good.exclude.some((id) => !contains(id))) {
-    return { state: fresh(session.id, rows), status: "history-reset" }
+    // A committed rewind invalidates notes from the abandoned branch, not
+    // unrelated exclusions still anchored in this epoch. groupsFor rechecks them.
+    const next = fresh(session.id, rows)
+    next.good.exclude = s.good.exclude.filter(contains)
+    return { state: next, status: "history-reset" }
   }
   let status = "ready"
   // Taking back an unanswered prompt commits a native revert. Losing the
@@ -153,7 +188,26 @@ export function reconcile(s, session, rows) {
     const next =
       (p.after === null || at >= 0) &&
       rows.slice(at + 1).find((r) => r.type === "assistant" || r.type === "user")
-    if (next && settled(next) && next.finish && !next.error && modelKey(next.model) === p.model) {
+    // A native pre-output retry reuses an empty assistant with a retry
+    // marker. A crash, a different model, or a later user turn is not proof.
+    if (
+      retryModel &&
+      retryPlaceholder(next) &&
+      modelKey(next.model) === p.model &&
+      modelKey(retryModel) === p.model &&
+      rows.findLast((r) => r.type === "assistant" || r.type === "user") === next &&
+      p.value.exclude.every(contains)
+    )
+      return { state: s, status: "retrying" }
+    if (
+      next &&
+      settled(next) &&
+      next.finish &&
+      next.finish !== "error" &&
+      !next.error &&
+      modelKey(next.model) === p.model &&
+      p.value.exclude.every(contains)
+    ) {
       s.good = { ...p.value, anchor: next.id }
       status = "accepted"
     } else {
@@ -674,7 +728,21 @@ export function project(messages, groups, current, insertions) {
   return result
 }
 
-export function draftValue(draft, state, groups) {
+const digest = (text) => createHash("sha256").update(text).digest("hex")
+
+// The index already contains every eligible ID. Bind it to this exact published
+// view rather than copying all IDs into every journal, even on idle and retry.
+// A missing/stale index can prevent a new exclusion, never a restore or notes edit.
+function knownIDs(view, dir) {
+  if (!view.index) return new Set(view.eligible) // legacy v1
+  const text = readText(join(dir, "index.jsonl"), view.index.bytes)
+  if (!text || digest(text) !== view.index.digest) throw problem("index-changed")
+  const ids = new Set()
+  for (const line of text.split("\n")) if (line) ids.add(JSON.parse(line).id)
+  return ids
+}
+
+export function draftValue(draft, state, groups, dir) {
   if (
     !plain(draft) ||
     Object.keys(draft).some(
@@ -689,22 +757,28 @@ export function draftValue(draft, state, groups) {
     !Array.isArray(draft.exclude) ||
     draft.exclude.some((x) => typeof x !== "string") ||
     new Set(draft.exclude).size !== draft.exclude.length ||
-    typeof draft.notes !== "string" ||
-    bytes(draft.notes) > MAX_NOTES
+    typeof draft.notes !== "string"
   )
-    throw new Error("invalid or stale memory revision")
-  const known = new Set(state.view.eligible),
-    eligible = new Set(groups.map((g) => g.id))
+    throw problem("invalid-or-stale")
+  if (
+    draft.notes === state.good.notes &&
+    draft.exclude.length === state.good.exclude.length &&
+    draft.exclude.every((id, i) => id === state.good.exclude[i])
+  )
+    return state.good
   const accepted = new Set(state.good.exclude)
   // Existing exclusions may be dormant in this provider's lowered history.
   // Never apply them to an incomplete group, but allow notes-only edits/restores.
-  if (draft.exclude.some((id) => !accepted.has(id) && (!known.has(id) || !eligible.has(id))))
-    throw new Error("unknown or protected block")
-  if (
-    draft.notes === state.good.notes &&
-    JSON.stringify(draft.exclude) === JSON.stringify(state.good.exclude)
-  )
-    return state.good
+  const additions = draft.exclude.filter((id) => !accepted.has(id))
+  if (additions.length) {
+    const known = knownIDs(state.view, dir),
+      eligible = new Set(groups.map((g) => g.id))
+    if (additions.some((id) => !known.has(id) || !eligible.has(id))) throw problem("unknown-or-protected")
+    // Reserve room for later note edits even at the resource fuse.
+    if (bytes(draft.exclude) > MAX_DRAFT - 8 * MiB) throw problem("exclusion-capacity")
+  }
+  // Includes actual escaping. Leave slack for native anchor changes, not for IDs.
+  if (bytes(draft) > MAX_DRAFT - 4096) throw problem("draft-capacity")
   return value(state.view.anchor, draft.exclude, draft.notes)
 }
 
@@ -737,16 +811,16 @@ function reconcileArchive(dir, before, state, rows) {
     const archive = new ColdArchive(dir)
     const changedEpoch = before && before.epoch !== state.epoch
     const checkpoint = changedEpoch && before.compaction?.id === state.epoch
-    if (before?.pending && !changedEpoch && before.pending.value.revision === state.good.revision)
-      archive.accept("primary", state.good.revision)
+    const confirmedRevision = checkpoint ? before.compaction.value.revision : state.good.revision
+    if (before?.pending && before.pending.value.revision === confirmedRevision)
+      archive.accept("primary", confirmedRevision)
     else archive.discard("primary")
     if (checkpoint) archive.accept("compaction", state.epoch)
     else if (!state.compaction || before?.compaction?.id !== state.compaction.id)
       archive.discard("compaction")
-    // A confirmed forward checkpoint preserves past epochs. If the journal
-    // cannot identify an epoch transition, prefer losing cold copies to
-    // exposing evidence from an abandoned branch.
-    archive.prune(state.epoch, new Set(rows.map((r) => r.id)), !before || (changedEpoch && !checkpoint))
+    // Unknown epochs and missing journals are quarantined before opening the
+    // archive. Only prune rows demonstrably removed from a known branch.
+    if (before && !changedEpoch) archive.prune(state.epoch, new Set(rows.map((r) => r.id)))
     return archive
   })
 }
@@ -858,115 +932,311 @@ function measureProjection(raw, rows, groups, blocked, messages, excluded) {
   return { counts, bytes: messages.length ? offset : 2 }
 }
 
+// Keep failed drafts and abandoned epochs outside the searchable archive. A
+// link snapshots the old inode before atomic replacement, never its target.
+function preserve(dir, name) {
+  const file = join(dir, name)
+  const saved = name + ".recovery-" + revision()
+  try {
+    if (!lstatSync(file).isFile()) return
+    try {
+      linkSync(file, join(dir, saved))
+    } catch (e) {
+      if (!["ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV", "EMLINK"].includes(e.code)) throw e
+      copyFileSync(file, join(dir, saved), C.COPYFILE_EXCL)
+    }
+    return saved
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e
+  }
+}
+function isolateArchive(dir) {
+  const saved = "archive.recovery-" + revision()
+  try {
+    renameSync(join(dir, "archive"), join(dir, saved))
+    return saved
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e
+  }
+}
+function reason(e) {
+  return e instanceof SyntaxError ? "invalid-json" : (e.code ?? "io-error")
+}
+function bestEffort(fn) {
+  try {
+    return fn()
+  } catch (e) {
+    console.warn("[ocm] auxiliary write failed:", reason(e))
+  }
+}
+
+// Only the confirmed snapshot is a fallback. memory.json may contain an edit
+// that never reached the provider. Do not repair temporary I/O errors by writing
+// an empty journal over them, or by interpreting absence as a history rewind.
+function loadJournal(dir, id) {
+  let failure
+  try {
+    const state = readJSON(join(dir, "last-good.json"), MAX_STATE)
+    if (validState(state, id)) return { state }
+    if (state !== undefined) failure = "invalid-journal"
+  } catch (e) {
+    failure = reason(e)
+  }
+  const transient = failure && !["invalid-journal", "invalid-json"].includes(failure)
+  let backup, archive
+  try {
+    // Never unpublish years of valid prior epochs on a transient read failure.
+    if (!transient) archive = isolateArchive(dir)
+    backup = readJSON(join(dir, "accepted.json"), MAX_STATE)
+    if (
+      backup !== undefined &&
+      (!validState(backup, id) || backup.pending || backup.view || backup.compaction)
+    )
+      return { readOnly: true, failure: "invalid-backup" }
+    if (transient) return { state: backup, readOnly: true, failure }
+    if (failure) preserve(dir, "last-good.json")
+    return { state: backup, failure: failure ?? (backup || archive ? "missing-journal" : undefined), archive }
+  } catch (e) {
+    return { state: validState(backup, id) ? backup : undefined, readOnly: true, failure: reason(e) }
+  }
+}
+
+const confirmed = (state) => ({
+  version: VERSION,
+  sessionID: state.sessionID,
+  epoch: state.epoch,
+  good: state.good,
+  view: null,
+  pending: null,
+  compaction: null,
+})
+
+// Snapshot only history-confirmed memory, before publishing a new candidate.
+// A failed auxiliary write leaves the old stamp, so the next hook retries it.
+function journalText(dir, state) {
+  if (state.backupRevision !== state.good.revision)
+    bestEffort(() => {
+      atomic(join(dir, "accepted.json"), confirmed(state))
+      state.backupRevision = state.good.revision
+    })
+  return encode(state, MAX_STATE)
+}
+
+function indexText(groups, excluded) {
+  return (
+    groups
+      .map((g) =>
+        JSON.stringify({
+          id: g.id,
+          bytes: g.bytes,
+          prefixBytes: g.prefixBytes ?? null,
+          noticeCount: g.notices?.length ?? 0,
+          tools: g.tools,
+          preview: g.preview,
+          excluded: excluded.has(g.id),
+        }),
+      )
+      .join("\n") + "\n"
+  )
+}
+
+// Only notes cross an epoch. Never duplicate the exclusion set here.
+const receipt = (id, view) => ({ id, value: { ...view, exclude: [], projection: undefined } })
+
 export class ContextStore {
   constructor(root, noteProjection = "anchored") {
     this.root = root
     this.noteProjection = ["anchored", "defer", "journal"].includes(noteProjection) ? noteProjection : "eager"
+    this.checkpoints = new Map()
+    this.active = new Map()
+  }
+  load(dir, id) {
+    const loaded = loadJournal(dir, id)
+    const active = this.active.get(id)
+    if (loaded.readOnly && active) loaded.state = { ...active.snapshot }
+    const checkpoint = this.checkpoints.get(id)
+    const state = loaded.state
+    if (state && checkpoint && state.epoch === checkpoint.epoch) {
+      // A manual checkpoint can start after idle, with both files temporarily
+      // unreadable. Recheck the old accepted anchors once storage recovers.
+      if (checkpoint.ids) {
+        if (
+          (!state.good.anchor || checkpoint.ids.has(state.good.anchor)) &&
+          state.good.exclude.every((key) => checkpoint.ids.has(key))
+        )
+          state.compaction = receipt(checkpoint.id, state.good)
+      } else if (
+        state.good.revision === checkpoint.value.revision ||
+        state.pending?.value.revision === checkpoint.value.revision
+      )
+        state.compaction = { id: checkpoint.id, value: checkpoint.value }
+    }
+    return loaded
   }
   prepare(session, rows, event, kind) {
+    if (session.revert) return { messages: event.messages, status: "revert-staged", active: false }
     const dir = directory(this.root, session.id)
     const file = join(dir, "last-good.json"),
       draftPath = join(dir, "memory.json")
-    let previous,
-      readError = false
-    try {
-      previous = readJSON(file, MAX_STATE)
-    } catch {
-      readError = true
-    }
-    const before = archiveBefore(previous, session.id)
-    let { state, status } = reconcile(previous, session, rows)
-    if (session.revert) return { messages: event.messages, status, dir, active: false }
-    const archive = reconcileArchive(dir, before, state, rows)
-    if (readError) status = "state-recovered"
+    const loaded = this.load(dir, session.id)
+    const old = loaded.state
+    const before = archiveBefore(old, session.id)
+    let { state, status } = reconcile(old, session, rows, kind === "primary" ? event.model : undefined)
+    const active = { snapshot: confirmed(state) }
+    if (old || !loaded.readOnly) this.active.set(session.id, active)
+    const marker =
+      kind === "compaction" && rows.findLast((r) => r.type === "compaction" && r.status === "running")
     const blocked = new Map()
     const groups = groupsFor(event.messages, rows, {
       blocked,
       parentID: session.id,
       children: event.ocmChildren,
-      accepted: new Set(state.good.exclude),
+      accepted: new Set(status === "retrying" ? state.pending.value.exclude : state.good.exclude),
     })
-    let current = state.good
-    // On reset or rollback, discard stale draft. On a normal boundary the
-    // candidate may reference the just-accepted revision from the previous call.
-    if (
-      state.view &&
-      !["rolled-back", "history-reset", "epoch-reset", "checkpoint", "provider-rejected"].includes(status)
-    ) {
-      try {
-        const draft = readJSON(draftPath, MAX_DRAFT)
-        if (draft !== undefined) current = draftValue(draft, state, groups)
-      } catch {
-        status = "draft-rejected"
-      }
-    }
-    const anchor = historyTail(rows)
     const limitFor =
       event.ocmLimitFor ??
       ((model) => (modelKey(model) === modelKey(event.model) ? event.ocmLimit : undefined))
-    if (kind === "compaction") {
-      const messages = project(event.messages, groups, current)
-      const marker = rows.findLast((r) => r.type === "compaction" && r.status === "running")
-      // Do not commit the candidate here: compaction may fail.
-      if (marker) {
-        stageArchive(archive, "compaction", marker.id, state.epoch, current, groups, rows, event.messages)
-        state.compaction = { id: marker.id, value: current }
-      }
-      atomic(file, state)
-      return { messages, status, dir, active: true }
+    const render = (view, base = state) =>
+      kind === "compaction"
+        ? project(event.messages, groups, view)
+        : projectPrimary(this.noteProjection, base, view, event.messages, groups, (input) =>
+            withStepMeters(input, rows, groups, limitFor),
+          )
+    const result = (messages) => ({ messages, status, dir, active: true })
+    if (status === "retrying") {
+      const view = state.pending.value
+      active.snapshot.pending = state.pending
+      active.sent = view.revision
+      return result(render(view, { good: view }))
     }
-    if (
-      status === "new" &&
-      previous === undefined &&
-      state.epoch === null &&
-      ["defer", "journal"].includes(this.noteProjection)
-    )
-      state.good.projection = { mode: this.noteProjection, events: [] }
-    const render = (view) =>
-      projectPrimary(this.noteProjection, state, view, event.messages, groups, (input) =>
-        withStepMeters(input, rows, groups, limitFor),
-      )
-    const messages = render(current)
-    const excluded = new Set(current.exclude)
-    const projection = measureProjection(event.messages, rows, groups, blocked, messages, excluded)
-    if (current.revision !== state.good.revision) {
-      projection.edit = editMetrics(state.good, current, render(state.good), messages)
-      stageArchive(archive, "primary", current.revision, state.epoch, current, groups, rows, event.messages)
-      state.pending = { value: current, after: anchor, model: modelKey(event.model) }
-    }
-    const eligible = groups.map((g) => g.id)
-    state.view = { revision: current.revision, anchor, eligible }
-    // Publish the journal last: partial publication cannot confirm a draft.
-    // Only the durable history confirms pending.
-    atomic(draftPath, viewFile(state, current, anchor))
-    atomic(
-      join(dir, "index.jsonl"),
-      groups
-        .map((g) =>
-          JSON.stringify({
-            id: g.id,
-            bytes: g.bytes,
-            prefixBytes: g.prefixBytes ?? null,
-            noticeCount: g.notices?.length ?? 0,
-            tools: g.tools,
-            preview: g.preview,
-            excluded: excluded.has(g.id),
-          }),
+    const fallback = (failure) => {
+      if (marker)
+        this.checkpoints.set(
+          session.id,
+          old
+            ? { epoch: state.epoch, ...receipt(marker.id, state.good) }
+            : { epoch: epochOf(rows), id: marker.id, ids: new Set(rows.map((r) => r.id)) },
         )
-        .join("\n") + "\n",
-      true,
-    )
-    this.meter(dir, session, rows, current, status, event, projection, groups)
-    atomic(file, state)
-    return { messages, status, dir, active: true }
+      status = "storage-error"
+      bestEffort(() => this.meter(dir, session, rows, state.good, status, { event, storage: { failure } }))
+      return result(render(state.good))
+    }
+    if (loaded.readOnly) return fallback(loaded.failure)
+    let recovery = loaded.archive,
+      rejected
+    try {
+      if (status === "epoch-reset") {
+        preserve(dir, "last-good.json")
+        recovery = isolateArchive(dir)
+      } else if (status === "history-reset") preserve(dir, "last-good.json")
+      if (loaded.failure) status = "state-recovered"
+      const archive = reconcileArchive(dir, before, state, rows)
+      let current = state.good
+      if (
+        state.view &&
+        !["rolled-back", "history-reset", "epoch-reset", "checkpoint", "provider-rejected"].includes(status)
+      ) {
+        try {
+          const draft = readJSON(draftPath, MAX_DRAFT)
+          if (draft !== undefined) current = draftValue(draft, state, groups, dir)
+        } catch (e) {
+          if (e.code === "changed-during-read" || (e.code?.startsWith("E") && e.code !== "ELOOP")) throw e
+          status = "draft-rejected"
+          rejected = { reason: reason(e), bytes: e.size }
+        }
+      }
+      const anchor = historyTail(rows)
+      if (
+        rejected ||
+        ["rolled-back", "provider-rejected", "state-recovered", "history-reset", "epoch-reset"].includes(
+          status,
+        )
+      ) {
+        rejected ??= { reason: loaded.failure ?? status }
+        rejected.file = preserve(dir, "memory.json")
+      }
+      if (kind === "compaction") {
+        if (rejected)
+          bestEffort(() => this.meter(dir, session, rows, state.good, status, { storage: { rejected } }))
+        if (marker) {
+          state.compaction = receipt(marker.id, current)
+          stageArchive(archive, "compaction", marker.id, state.epoch, current, groups, rows, event.messages)
+        }
+        atomic(file, journalText(dir, state), true)
+        this.checkpoints.delete(session.id)
+        return result(render(current))
+      }
+      if (
+        status === "new" &&
+        !old &&
+        state.epoch === null &&
+        ["defer", "journal"].includes(this.noteProjection)
+      )
+        state.good.projection = { mode: this.noteProjection, events: [] }
+      const messages = render(current)
+      const excluded = new Set(current.exclude)
+      const projection = measureProjection(event.messages, rows, groups, blocked, messages, excluded)
+      if (current.revision !== state.good.revision) {
+        projection.edit = editMetrics(state.good, current, render(state.good), messages)
+        // The retry placeholder is the eventual confirming assistant, not a
+        // completed predecessor. This matters when an earlier write failed.
+        const after = retryPlaceholder(rows.at(-1)) ? historyTail(rows.slice(0, -1)) : anchor
+        state.pending = { value: current, after, model: modelKey(event.model) }
+      }
+      const index = bestEffort(() => indexText(groups, excluded))
+      state.view = {
+        revision: current.revision,
+        anchor,
+        eligible: [],
+        index: index ? { bytes: bytes(index), digest: digest(index) } : undefined,
+      }
+      const memory = encode(viewFile(state, current, anchor), MAX_DRAFT)
+      const journal = journalText(dir, state)
+      if (state.pending)
+        stageArchive(archive, "primary", current.revision, state.epoch, current, groups, rows, event.messages)
+      // Write the journal temp first; neither a failed temp write nor a failed
+      // draft publish may commit a pending candidate. Publish the journal last.
+      atomic(file, journal, true, () => atomic(draftPath, memory, true))
+      this.checkpoints.delete(session.id)
+      // Retain the sent candidate as evidence, not as confirmed memory. During
+      // an I/O fault only the normal history reconciliation can promote it.
+      active.snapshot.pending = state.pending
+      active.sent = state.pending?.value.revision
+      const storage = {
+        draftBytes: bytes(memory),
+        draftLimitBytes: MAX_DRAFT,
+        draftRemainingBytes: MAX_DRAFT - bytes(memory),
+        notesBytes: bytes(current.notes),
+        excludedBlocks: excluded.size,
+        eligibleBlocks: groups.length,
+        journalBytes: bytes(journal),
+        journalLimitBytes: MAX_STATE,
+        recovery,
+        rejected,
+      }
+      if (
+        !index ||
+        !bestEffort(() => {
+          atomic(join(dir, "index.jsonl"), index, true)
+          return true
+        })
+      )
+        storage.failure = "index-write"
+      bestEffort(() =>
+        this.meter(dir, session, rows, current, status, { event, projection, groups, storage }),
+      )
+      return result(messages)
+    } catch (e) {
+      return fallback(reason(e))
+    }
   }
-  meter(dir, session, rows, current, status, event, projection, groups) {
+  meter(dir, session, rows, current, status, { event, projection, groups, storage, journalBytes }) {
     const last = rows.findLast((r) => r.type === "assistant" && r.tokens && !r.error)
     const t = last?.tokens
     const total = inputTokens(t)
     let previous
     try {
-      previous = readJSON(join(dir, "meter.json"), MAX_DRAFT)
+      previous = readJSON(join(dir, "meter.json"), MiB)
     } catch {}
     const selectedModel = event?.model ?? session.model ?? null
     const limit = event
@@ -976,11 +1246,14 @@ export class ContextStore {
         : null
     const excluded = new Set(current.exclude)
     const same = previous?.revision === current.revision ? previous : null
+    if (same?.storage && journalBytes) same.storage.journalBytes = journalBytes
     const meter = {
       version: VERSION,
       sessionID: session.id,
       revision: current.revision,
       status,
+      storage: storage ?? same?.storage ?? null,
+      lastRejection: storage?.rejected ?? previous?.lastRejection ?? null,
       model: selectedModel,
       limit,
       lastMeasuredModel: last?.model ?? null,
@@ -1007,11 +1280,14 @@ export class ContextStore {
     let old
     try {
       if (!lstatSync(dir).isDirectory()) return
-      old = readJSON(file, MAX_STATE)
+      if (session.revert) return
+      const loaded = this.load(dir, session.id)
+      if (loaded.failure || loaded.readOnly) return
+      old = loaded.state
     } catch {
       return
     }
-    if (!old || session.revert) return
+    if (!old) return
     // A terminal event may arrive after a newer primary hook has already
     // consumed the checkpoint and staged its next edit. Do not reconcile
     // that edit merely because an earlier compaction event was delivered.
@@ -1028,10 +1304,15 @@ export class ContextStore {
       return
     const before = archiveBefore(old, session.id)
     const { state, status } = reconcile(old, session, rows)
+    if (status === "epoch-reset" || status === "history-reset") preserve(dir, "last-good.json")
+    if (status === "epoch-reset") isolateArchive(dir)
     reconcileArchive(dir, before, state, rows)
-    atomic(file, state)
+    const journal = journalText(dir, state)
+    atomic(file, journal, true)
+    this.checkpoints.delete(session.id)
+    this.active.delete(session.id)
     // Keep an unconsumed edit written by the model during its final step.
-    this.meter(dir, session, rows, state.good, status)
+    bestEffort(() => this.meter(dir, session, rows, state.good, status, { journalBytes: bytes(journal) }))
   }
   reject(id) {
     if (!sessionID(id)) return false
@@ -1039,12 +1320,19 @@ export class ContextStore {
       file = join(dir, "last-good.json")
     try {
       if (!lstatSync(dir).isDirectory()) return false
-      const state = readJSON(file, MAX_STATE)
-      if (!validState(state, id) || !state.pending) return false
+      const { state, failure, readOnly } = loadJournal(dir, id)
+      if (
+        failure ||
+        readOnly ||
+        !state?.pending ||
+        this.active.get(id)?.sent !== state.pending.value.revision
+      )
+        return false
       state.pending = null
       state.view = null
       state.notice = "provider-rejected"
       atomic(file, state)
+      this.active.set(id, { snapshot: confirmed(state) })
       archiveSafely(() => new ColdArchive(dir).discard("primary"))
       return true
     } catch {
@@ -1053,12 +1341,14 @@ export class ContextStore {
   }
   pause(id) {
     if (!sessionID(id)) return
+    this.active.delete(id)
+    this.checkpoints.delete(id)
     const dir = join(this.root, id),
       file = join(dir, "last-good.json")
     try {
       if (!lstatSync(dir).isDirectory()) return
-      const s = readJSON(file, MAX_STATE)
-      if (!validState(s, id) || (!s.view && !s.pending && !s.compaction)) return
+      const { state: s, failure, readOnly } = loadJournal(dir, id)
+      if (failure || readOnly || !s || (!s.view && !s.pending && !s.compaction)) return
       s.view = null
       s.pending = null
       s.compaction = null
@@ -1071,6 +1361,8 @@ export class ContextStore {
     } catch {}
   }
   remove(id) {
+    this.active.delete(id)
+    this.checkpoints.delete(id)
     if (sessionID(id)) rmSync(join(this.root, id), { recursive: true, force: true })
   }
 }

@@ -399,8 +399,10 @@ const notesOf = (ms) =>
 function trial(mode) {
   const history = [...rows],
     raw = [...messages]
-  const prepare = (input = raw, option = mode) =>
-    new ContextStore(root, option).prepare(session, history, evt(input), "primary")
+  const prepare = (input = raw, option = mode) => {
+    store = new ContextStore(root, option)
+    return store.prepare(session, history, evt(input), "primary")
+  }
   const baseline = prepare().messages
   const change = (notes, exclude = []) => {
     edit(session, (d) => Object.assign(d, { notes, exclude }))

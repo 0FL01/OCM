@@ -151,28 +151,9 @@ export default {
         )
         if (!prepared.active) return
         event.messages = prepared.messages
-        if (kind === "primary") {
-          event.system.push({ type: "text", text: guidance })
-          if (
-            [
-              "draft-rejected",
-              "provider-rejected",
-              "rolled-back",
-              "state-recovered",
-              "history-reset",
-              "epoch-reset",
-            ].includes(prepared.status)
-          )
-            event.messages.push({
-              role: "user",
-              content: [
-                {
-                  type: "text",
-                  text: "[OCM: " + prepared.status + "; using a valid memory view. See meter.json.]",
-                },
-              ],
-            })
-        }
+        // A one-request diagnostic becomes a moving suffix on retries. Keep
+        // status and recovery details in the session meter, not in history.
+        if (kind === "primary") event.system.push({ type: "text", text: guidance })
       } catch (e) {
         // Fail open to the unchanged native request; never log history or notes.
         console.warn("[ocm] context preparation failed:", e?.code ?? e?.name ?? "error")

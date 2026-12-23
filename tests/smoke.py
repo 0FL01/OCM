@@ -2,7 +2,7 @@
 """Exercise OCM through native OpenCode 2 and a loopback Chat Completions server.
 
 python3 tests/smoke.py --opencode /path/to/opencode
-python3 tests/smoke.py --plugin github:0FL01/OCM#v0.2.0
+python3 tests/smoke.py --plugin github:0FL01/OCM#v0.2.1
 
 The default loads the checkout directly. A GitHub spec requires network access;
 only test trusted revisions, since plugins run with the user's privileges.
@@ -47,9 +47,13 @@ class Provider(BaseHTTPRequestHandler):
         first = not self.server.requests
         self.server.requests.append(request)
         messages = json.dumps(request["messages"])
-        if REJECT in messages:
-            body = json.dumps({"error": {"message": "Fixture rejected draft", "type": "invalid_request_error"}}).encode()
-            self.send_response(400)
+        if self.server.observe:
+            self.server.observe()
+        status = next(self.server.failures, None)
+        if status:
+            kind = {429: "rate_limit_error", 503: "server_error"}.get(status, "invalid_request_error")
+            body = json.dumps({"error": {"message": f"Fixture HTTP {status}", "type": kind}}).encode()
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -181,20 +185,24 @@ def opencode(binary, home, settings):
                 proc.kill()
 
 
-def exercise(post, requests, home, delivered):
+def exercise(post, mock, home):
+    requests = mock.requests
     sid = post("session", title="OCM smoke", model={"providerID": "mock", "id": "test"})["id"]
     context = home / "state" / "opencode" / "context" / sid
     memory = context / "memory.json"
 
-    def turn(text=None):
+    def turn(text=None, failures=(), observe=None):
         start = len(requests)
+        mock.failures = iter(failures)
+        mock.observe = observe
         if text is None:
             post(f"session/{sid}/compact")
         else:
             post(f"session/{sid}/prompt", text=text)
         post(f"experimental/session/{sid}/wait")
         batch = requests[start:]
-        assert len(batch) == (2 if start == 0 or text in ("Check restoration", "Check rollback") else 1), f"{text}: got {len(batch)} requests"
+        expected = 2 if start == 0 or text == "Check restoration" else 1 + len(failures)
+        assert len(batch) == expected, f"{text}: got {len(batch)} requests, expected {expected}"
         for request in batch:
             tools = {tool["function"]["name"] for tool in request["tools"]}
             assert {"shell", "read"} <= tools and not REMOVED & tools, sorted(tools)
@@ -219,8 +227,27 @@ def exercise(post, requests, home, delivered):
         tmp.write_text(json.dumps(draft))
         tmp.replace(memory)
 
+    # Inspect the journal before each HTTP response, including the eventual success.
+    archive = context / "archive" / "blocks"
+    archived_read = archive / f"{block}.txt"
+    journal = context / "last-good.json"
+    previous = json.loads(journal.read_text())["good"]["revision"]
+    attempts = []
+
+    def observe():
+        state = json.loads(journal.read_text())
+        pending = state["pending"]
+        attempts.append((pending and pending["value"], state["good"]["revision"], archived_read.exists()))
+
     edit([block])
-    hidden = turn("Check exclusion")
+    hidden = turn("Check exclusion", failures=(429, 503), observe=observe)
+    original = requests[-3]["messages"]
+    assert all(r["messages"] == original for r in requests[-2:]), "transient retry changed provider input"
+    pending = attempts[0][0]
+    assert pending and attempts == [(pending, previous, False)] * 3, "retry changed or published the pending edit"
+    confirmed = json.loads(journal.read_text())
+    assert confirmed["pending"] is None and confirmed["good"]["revision"] == pending["revision"]
+    assert MARKER in archived_read.read_text()
     assert MARKER not in hidden and "call_fixture" not in hidden and NOTE in hidden
     assert METER not in hidden, "orphaned step meter"
     before = requests[-1]["messages"]
@@ -234,10 +261,19 @@ def exercise(post, requests, home, delivered):
     assert MARKER in restored and METER in restored and NOTE in restored
     assert "RECALL_READY" in restored, "ocm-recall is not available in the agent shell"
 
-    edit([block], REJECT)
-    retried = turn("Check rollback")
-    assert REJECT in json.dumps(requests[-2]["messages"])
-    assert REJECT not in retried and MARKER in retried and NOTE in retried and "OCM_APPEND_F3D1" in retried
+    for status in (400, 422):
+        edit([block], REJECT)
+        retried = turn(f"Check rollback {status}", failures=(status,))
+        rejected = json.dumps(requests[-2]["messages"])
+        assert REJECT in rejected and MARKER not in rejected
+        assert REJECT not in retried and MARKER in retried and NOTE in retried and "OCM_APPEND_F3D1" in retried
+        assert "[OCM: " not in retried, "ephemeral rollback diagnostic reached the provider"
+
+    edit(["unknown-block"], REJECT)
+    invalid = turn("Check invalid draft")
+    assert REJECT not in invalid and MARKER in invalid and NOTE in invalid and "OCM_APPEND_F3D1" in invalid
+    assert "[OCM: " not in invalid, "ephemeral draft diagnostic reached the provider"
+    assert json.loads(memory.read_text())["exclude"] == []
 
     # The compaction hook must honor a fresh draft, not just the last accepted view.
     edit([block])
@@ -246,14 +282,13 @@ def exercise(post, requests, home, delivered):
     resumed = turn("Resume after compaction")
     assert "OCM_CHECKPOINT" in resumed and NOTE in resumed and MARKER not in resumed
     assert json.loads(memory.read_text())["exclude"] == []
-    archive = context / "archive" / "blocks"
-    assert MARKER in (archive / f"{block}.txt").read_text()
+    assert MARKER in archived_read.read_text()
     # This user prompt was never excluded; only compaction can have archived it.
     assert any("Check restoration" in path.read_text() for path in archive.glob("*.txt"))
 
     # Synchronize on the actual native notices: their order and number of turns vary.
     post(f"session/{sid}/prompt", text="Run parallel shells")
-    assert delivered.wait(15), "missing background shell results"
+    assert mock.delivered.wait(15), "missing background shell results"
     post(f"experimental/session/{sid}/wait")
     entries = (context / "index.jsonl").read_text().splitlines()
     (group,) = [e for e in map(json.loads, entries) if e["tools"] == ["shell"] * 3]
@@ -298,10 +333,10 @@ def main():
                 settings["plugins"].extend(profile.pop("plugins")[1:])
                 settings.update(profile)
             with opencode(Path(binary).absolute(), home, settings) as post:
-                exercise(post, mock.requests, home, mock.delivered)
+                exercise(post, mock, home)
         finally:
             mock.shutdown()
-    print(f"PASS: tools, meter, anchored append, parallel shells, exclude/restore, rollback, manual compaction and archive ({plugin})")
+    print(f"PASS: tools, meter, anchored append, parallel shells, exclude/restore, transient retries, rollback, manual compaction and archive ({plugin})")
 
 
 if __name__ == "__main__":

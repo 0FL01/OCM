@@ -25,14 +25,14 @@ In a broader sample of 16 sessions, we inferred **501 context edits** from archi
 
 ## Install
 
-Minimum tested version: **OpenCode 2.5.1**. [CI](https://github.com/0FL01/OCM/actions) runs OpenCode 2.5.1 and 2.6.6 on Linux (x64) and macOS (Apple Silicon). Windows is untested and not guaranteed to work.
+Support starts at **OpenCode 2.6.7**. Older versions are untested, not blocked. [CI](https://github.com/0FL01/OCM/actions) runs OpenCode 2.6.7 on Linux (x64) and macOS (Apple Silicon). Windows is untested and not guaranteed to work.
 
 Python 3 with SQLite is optional for cross-session search.
 
 Install the server plugin from GitHub:
 
 ```sh
-opencode plugin add github:0FL01/OCM#v0.2.0
+opencode plugin add github:0FL01/OCM#v0.2.1
 ```
 
 OCM uses the native shell for file operations and text searches. It removes `write`, `edit`, `patch`, `glob`, `grep`, `cd`, `todowrite`, `generate_image`, `generate_video` and `websearch`. It keeps `read` for images and PDFs. MCP servers are unchanged.
@@ -40,7 +40,7 @@ OCM uses the native shell for file operations and text searches. It removes `wri
 For the **full shell-first profile**, use this instead (requires Node.js and npx):
 
 ```sh
-npx github:0FL01/OCM#v0.2.0 --apply
+npx github:0FL01/OCM#v0.2.1 --apply
 ```
 
 Omit `--apply` to preview. This adds the same plugin to your global config, selects Bash, disables the built-in browser, search providers and OpenAI prompt template, and configures compaction. It backs up an existing config before changing it. You can also merge [the profile](config/shell-first.jsonc) by hand.
@@ -61,10 +61,12 @@ Each session has a directory under `${XDG_STATE_HOME:-$HOME/.local/state}/openco
 | --- | --- |
 | `index.jsonl` | Removable steps, sizes, prefix offsets and previews |
 | `memory.json` | Excluded step IDs and working notes |
-| `meter.json` | Input usage, cache reads, protected bytes and edit measurements |
+| `meter.json` | Input usage, cache reads, protected bytes, storage and edit measurements |
 | `archive/blocks/` | Searchable text from accepted exclusions and completed compactions |
 
 The model edits `memory.json` through the shell. OCM checks the revision and applies valid changes to the next request. Appending to notes preserves earlier fragments even with exclusions. A completed parallel shell step can be hidden together with all of its background results. User messages and active operations cannot be excluded. There is no pruning schedule or separate summarization model.
+
+[Upgrading from 0.2.0](docs/memory.md#upgrading-from-020): the editable file stays v1. Back up the session directory before downgrading; older plugins can discard oversized state.
 
 Archives can contain prompts, commands and output. They are local files, not a security boundary. [Storage, permissions and recovery](docs/memory.md) · [Options and removal](docs/configuration.md)
 
