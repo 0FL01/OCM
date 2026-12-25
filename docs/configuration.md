@@ -7,7 +7,7 @@ OpenCode loads OCM as a server plugin. Use one entry in `opencode.json` or `open
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "github:0FL01/OCM#v0.2.1",
+      "package": "github:0FL01/OCM#v0.2.2",
       "options": {
         "enabled": true,
         "subagents": true,
@@ -51,7 +51,7 @@ To update, replace the Git tag in the existing plugin entry. See [state compatib
 For the plugin alone:
 
 ```sh
-opencode plugin remove github:0FL01/OCM#v0.2.1
+opencode plugin remove github:0FL01/OCM#v0.2.2
 ```
 
 For the full profile, restore your previous settings too. If nothing else changed, restore the backup printed by the installer. Backups are private files under `${XDG_STATE_HOME:-$HOME/.local/state}/opencode/ocm-backups/` and may contain sensitive settings. If the installer created a new file, remove only the entries it added. If both global JSON and JSONC files exist or the config is a symlink, merge the profile manually.
@@ -65,7 +65,7 @@ bun install --frozen-lockfile --ignore-scripts
 bun test
 OCM_STRESS=1 bun test tests/ocm-scale.test.js   # optional long-history replay
 python3 tests/smoke.py --opencode /path/to/opencode
-python3 tests/smoke.py --opencode /path/to/opencode --plugin github:0FL01/OCM#v0.2.1 --profile
+python3 tests/smoke.py --opencode /path/to/opencode --plugin github:0FL01/OCM#v0.2.2 --profile
 ```
 
-The smoke test starts a temporary server with its own home, database and loopback provider. It checks the tool list sent to the model, meter, stable prefix on append with exclusions, parallel background shells, exclusion, restore, shell access to recall, HTTP 429/503 retry, 400/422 rollback, compaction and archive. The GitHub variant downloads the package. No provider account is required.
+The smoke test starts a temporary server with its own home, database and loopback provider. It checks the tool list sent to the model, meter, stable prefix on append with exclusions, parallel background shells, exclusion, restore, shell access to recall, HTTP 429/503 retry, 400/422 rollback, manual and automatic compaction request prefixes, resumption and archive. The GitHub variant downloads the package. No provider account is required.

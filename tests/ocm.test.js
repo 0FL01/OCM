@@ -59,7 +59,7 @@ describe("OCM projection", () => {
       lastCachedTokens: 109085,
       utilization: 109695 / 500000,
     })
-    expect(store.prepare(session, measured, evt(), "compaction").messages).toEqual(messages)
+    expect(store.prepare(session, measured, evt(), "compaction").messages).toEqual(p.messages)
     edit(session, (d) => (d.exclude = ["a"]))
     expect(store.prepare(session, measured, evt(), "primary").messages).toEqual([messages[0]])
     store.finish(session, [...measured, assistant("accepted")])
@@ -463,8 +463,10 @@ for (const mode of ["defer", "journal"]) {
     const compact = () => new ContextStore(root, mode).prepare(session, [...t.history, marker], evt(t.raw), "compaction")
     const summary = compact().messages
     expect(notesOf(summary)).toEqual(["first second"])
-    expect(summary[1].content[0].text).toBe(mark + "first second")
-    expect(contains(summary, "[OCM prev")).toBe(false)
+    const withoutNotes = (ms) => ms.filter((m) => !notesOf([m]).length)
+    expect(withoutNotes(summary)).toEqual(withoutNotes(accepted))
+    if (mode === "defer") expect(summary.slice(0, -1)).toEqual(accepted)
+    else expect(summary).toEqual(accepted.filter((m) => m.content[0].text !== mark + "first"))
     store.finish(session, [...t.history, { ...marker, status: "failed" }], true)
     expect(t.prepare().messages).toEqual(accepted)
     compact()
@@ -607,7 +609,98 @@ test("legacy sessions switch on note edit; missing or duplicate boundaries fall 
   expect(t.prepare(t.raw, "eager").messages[1].content[0].text).toBe(mark + "migrated")
 })
 
-test("checkpoint consumes one current note; after a checkpoint the next edit is anchored again", () => {
+for (const mode of ["anchored", "eager", "journal", "defer"]) {
+  test(`${mode}: a partial background summary never commits a different lowering`, () => {
+    const t = trial(mode)
+    const sent = t.change("alpha")
+    const accepted = t.complete()
+    const good = read(session, "last-good.json").good
+    const compact = (raw) => store.prepare(session, t.history, evt(raw), "compaction").messages
+    const partial = compact(t.raw.slice(0, 1))
+    expect(notesOf(partial)).toEqual(["alpha"])
+    expect(read(session, "last-good.json")).toMatchObject({ good, pending: null, compaction: null })
+    expect(existsSync(file(session, "archive/blocks/a.txt"))).toBe(false)
+    const prefix = compact(t.raw.slice(0, 3))
+    expect(prefix.slice(0, sent.length)).toEqual(sent)
+    expect(notesOf(prefix)).toEqual(["alpha"])
+    expect(t.prepare().messages).toEqual(accepted)
+  })
+}
+
+test("only a matching automatic swap publishes the held prefix and carries the latest accepted notes", () => {
+  const t = trial()
+  t.change("alpha")
+  const prefix = t.complete()
+  const raw = t.raw.slice()
+  t.complete()
+  const keepID = t.history.at(-1).id
+  const held = store.prepare(session, t.history, evt(raw), "compaction")
+  expect(held.messages).toEqual(prefix)
+  expect(read(session, "last-good.json").background.keepID).toBe(keepID)
+  t.change("later")
+  t.complete()
+  expect(existsSync(file(session, "archive/blocks/a.txt"))).toBe(false)
+  const cp = { type: "compaction", id: "swap", status: "completed", reason: "auto", metadata: { keepID } }
+  store.finish(session, [cp], true)
+  store.finish(session, [cp], true)
+  expect(read(session, "last-good.json")).toMatchObject({ epoch: "swap", good: { notes: "later" } })
+  const index = readFileSync(file(session, "archive/index.jsonl"), "utf8").trim().split("\n").map(JSON.parse)
+  expect(index.flatMap((e) => e.messageIDs)).toEqual(["u", "a", "step2"])
+  expect(existsSync(file(session, "archive/.compaction.json"))).toBe(false)
+})
+
+test("an immediate swap can only confirm the sent revision proved by the retained assistant", () => {
+  const t = trial()
+  const sent = t.change("just confirmed", ["a"])
+  const keepID = "ack"
+  t.history.push(assistant(keepID, [{}]))
+  expect(store.prepare(session, t.history, evt(t.raw), "compaction").messages).toEqual(sent)
+  expect(read(session, "last-good.json").good.notes).toBe("")
+  const cp = { type: "compaction", id: "swap", status: "completed", reason: "auto", metadata: { keepID } }
+  store.finish(session, [cp], true)
+  expect(read(session, "last-good.json").good.notes).toBe("just confirmed")
+  expect(existsSync(file(session, "archive/blocks/a.txt"))).toBe(true)
+})
+
+test("precomputation cannot consume a concurrent pending edit or validate an unrelated epoch", () => {
+  const t = trial()
+  t.change("confirmed")
+  t.complete()
+  t.change("pending", ["a"])
+  const before = read(session, "last-good.json")
+  const held = store.prepare(session, t.history, evt(t.raw.slice(0, 3)), "compaction")
+  expect(notesOf(held.messages)).toEqual(["confirmed"])
+  expect(read(session, "last-good.json")).toMatchObject(before)
+  expect(store.reject(session.id)).toBe(true)
+  const cp = { type: "compaction", id: "other", status: "completed", reason: "auto", metadata: { keepID: "a" } }
+  expect(store.prepare(session, [cp], evt([]), "primary").status).toBe("epoch-reset")
+  expect(read(session, "memory.json").notes).toBe("")
+  expect(existsSync(file(session, "archive/blocks/a.txt"))).toBe(false)
+})
+
+test("summary follows confirmed exclusions, restores and replacement, not an abandoned pending edit", () => {
+  const t = trial()
+  const marker = { type: "compaction", id: "summary", status: "running" }
+  const compact = () => store.prepare(session, [...t.history, marker], evt(t.raw), "compaction")
+  for (const [notes, exclude] of [["one", ["a"]], ["one two", []], ["replacement", []]]) {
+    t.change(notes, exclude)
+    const accepted = t.complete()
+    const good = read(session, "last-good.json").good
+    expect(compact().messages).toEqual(accepted)
+    expect(compact().messages).toEqual(accepted)
+    expect(read(session, "last-good.json").good).toEqual(good)
+    store.finish(session, t.history) // cancelled before checkpoint publication
+    expect(read(session, "last-good.json").compaction).toBeNull()
+    expect(existsSync(file(session, "archive/.compaction.json"))).toBe(false)
+    expect(t.prepare().messages).toEqual(accepted)
+  }
+  const before = t.prepare().messages
+  t.change("abandoned", ["a"])
+  expect(compact()).toMatchObject({ status: "rolled-back", messages: before })
+  expect(read(session, "last-good.json").compaction.value.notes).toBe("replacement")
+})
+
+test("checkpoint preserves anchored fragments; after success the next edit is anchored again", () => {
   const t = trial()
   t.change("first", ["a"])
   t.complete()
@@ -615,7 +708,8 @@ test("checkpoint consumes one current note; after a checkpoint the next edit is 
   const accepted = t.complete()
   const marker = { type: "compaction", id: "summary", status: "running" }
   const compact = () => store.prepare(session, [...t.history, marker], evt(t.raw), "compaction")
-  expect(fragments(compact().messages)).toEqual([mark + "first second"])
+  expect(fragments(accepted)).toEqual([mark + "first", continuation + " second"])
+  expect(compact().messages).toEqual(accepted)
   store.finish(session, [...t.history, { ...marker, status: "failed" }], true)
   expect(t.prepare().messages).toEqual(accepted)
   compact()

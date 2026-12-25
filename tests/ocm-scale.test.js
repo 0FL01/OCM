@@ -198,7 +198,9 @@ stress(
     const marker = { type: "compaction", id: "checkpoint", status: "running" }
     const compacting = prepare([...rows, marker], messages, "compaction")
     expect(compacting.status).toBe("ready")
-    expect(compacting.messages.some((m) => m.content[0].text.endsWith(appended))).toBe(true)
+    expect(compacting.messages.slice(0, visible.messages.length)).toEqual(visible.messages)
+    const fragments = compacting.messages.filter((m) => !m.id).map((m) => m.content[0].text)
+    expect(fragments.map((text) => text.slice(text.indexOf("\n") + 1)).join("")).toBe(appended)
     expectMemory(restored, appended)
     store = new ContextStore(root)
     const completed = [{ ...marker, status: "completed" }]

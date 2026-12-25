@@ -34,19 +34,27 @@ export default {
     const regs = [],
       lifetime = new AbortController()
     if (useShell) regs.push(await ctx.tool.transform(shellFirst))
-    // A Promise hook may outlive its interrupted native execution. A newer
-    // hook in the same session supersedes the older history snapshot, even
-    // if the newer hook finishes first. Never publish from a stale callback.
+    // Interrupted Promise hooks can outlive their native execution. A held
+    // summary can also legitimately overlap a primary; only a running marker
+    // makes it a foreground checkpoint that supersedes the older primary.
     const inFlight = new Map()
-    const begin = (id) => {
-      const previous = inFlight.get(id)
+    const summaryKey = (id) => `compaction:${id}`
+    const cancel = (key) => {
+      const previous = inFlight.get(key)
       if (previous) previous.cancelled = true
-      const ticket = { cancelled: false }
-      inFlight.set(id, ticket)
+    }
+    const begin = (id, summary = false) => {
+      const key = summary ? summaryKey(id) : id
+      cancel(key)
+      const other = inFlight.get(summaryKey(id))
+      if (!summary && other) other.superseded = true
+      const ticket = { key, cancelled: false, ready: summary && Promise.withResolvers() }
+      inFlight.set(key, ticket)
       return ticket
     }
-    const end = (id, ticket) => {
-      if (inFlight.get(id) === ticket) inFlight.delete(id)
+    const end = (ticket) => {
+      if (ticket.ready) ticket.ready.resolve()
+      if (inFlight.get(ticket.key) === ticket) inFlight.delete(ticket.key)
     }
     const cancelled = (ticket) => ticket.cancelled || lifetime.signal.aborted
     // Remote shells don't share the server's PATH or archive files.
@@ -128,7 +136,7 @@ export default {
       return limits.get(key)
     }
     const handler = (kind) => async (event) => {
-      const ticket = begin(event.sessionID)
+      const ticket = begin(event.sessionID, kind === "compaction")
       try {
         const session = await load(event.sessionID)
         if (cancelled(ticket)) return
@@ -139,10 +147,14 @@ export default {
         if (session.revert) return
         const rows = await history(event.sessionID)
         if (cancelled(ticket)) return
-        const limit = kind === "primary" ? await getLimit(event.model) : undefined
+        const limit = await getLimit(event.model)
         if (cancelled(ticket)) return
         const children = await childSnapshot(event.sessionID, rows, ticket)
         if (cancelled(ticket)) return
+        if (kind === "compaction" && rows.some((r) => r.type === "compaction" && r.status === "running")) {
+          if (ticket.superseded) return
+          cancel(event.sessionID)
+        }
         const prepared = store.prepare(
           session,
           rows,
@@ -153,22 +165,23 @@ export default {
         event.messages = prepared.messages
         // A one-request diagnostic becomes a moving suffix on retries. Keep
         // status and recovery details in the session meter, not in history.
-        if (kind === "primary") event.system.push({ type: "text", text: guidance })
+        event.system.push({ type: "text", text: guidance })
       } catch (e) {
         // Fail open to the unchanged native request; never log history or notes.
         console.warn("[ocm] context preparation failed:", e?.code ?? e?.name ?? "error")
       } finally {
-        end(event.sessionID, ticket)
+        end(ticket)
       }
     }
     regs.push(await ctx.session.hook("context", handler("primary")))
     regs.push(await ctx.session.hook("compaction", handler("compaction")))
+    regs.push(await ctx.session.hook("http.response", async (e) => store.response(e)))
     regs.push(
       await ctx.session.hook("retry", async (e) => {
         if (
           e.error?.type === "provider.invalid-request" &&
           [400, 422].includes(e.error.status) &&
-          store.reject(e.sessionID)
+          store.reject(e.sessionID, e.error.status)
         )
           e.decision = { retry: true, delay: 0 }
       }),
@@ -211,21 +224,33 @@ export default {
         } catch {}
       }),
     )
-    const settle = async (id, terminalCompactionOnly = false) => {
+    const settle = async (id, terminalCompactionOnly = false, confirm) => {
       // Completion notifications are asynchronous. A newer active request
       // already performs reconciliation and must not be superseded by one.
-      if (terminalCompactionOnly && inFlight.has(id)) return
+      if (terminalCompactionOnly && (inFlight.has(id) || inFlight.has(summaryKey(id)))) return
       const ticket = begin(id)
       try {
         const s = await load(id)
         if (cancelled(ticket) || !enabledFor(config, s)) return
         const rows = await history(id)
-        if (!cancelled(ticket)) store.finish(s, rows, terminalCompactionOnly)
+        if (!cancelled(ticket)) store.finish(s, rows, terminalCompactionOnly, confirm)
       } catch {
       } finally {
-        end(id, ticket)
+        end(ticket)
       }
     }
+    // Both auto and queued manual swaps resolve the model before replacing
+    // history. Wait only for overlapping hook preparation, never generation.
+    regs.push(
+      await ctx.session.hook("experimental.model.resolve", async ({ sessionID: id, kind }) => {
+        if (kind !== "primary" && kind !== "compaction") return
+        const summary = inFlight.get(summaryKey(id))
+        const sent = store.pendingConfirmation(id, !!summary)
+        if (!sent) return
+        if (summary) await summary.ready.promise
+        if (store.pendingConfirmation(id) === sent) await settle(id, false, sent)
+      }),
+    )
     regs.push(await ctx.session.hook("experimental.idle", (e) => settle(e.sessionID)))
     // Manual /compact is control-only: no idle hook or subsequent prompt is
     // guaranteed. The native terminal event follows the durable checkpoint.
@@ -243,8 +268,8 @@ export default {
           void pending.finally(() => settlements.delete(pending))
           continue
         }
-        const ticket = inFlight.get(id)
-        if (ticket) ticket.cancelled = true
+        cancel(id)
+        cancel(summaryKey(id))
         try {
           store.remove(id)
         } catch (e) {

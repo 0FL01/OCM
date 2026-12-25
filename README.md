@@ -32,7 +32,7 @@ Python 3 with SQLite is optional for cross-session search.
 Install the server plugin from GitHub:
 
 ```sh
-opencode plugin add github:0FL01/OCM#v0.2.1
+opencode plugin add github:0FL01/OCM#v0.2.2
 ```
 
 OCM uses the native shell for file operations and text searches. It removes `write`, `edit`, `patch`, `glob`, `grep`, `cd`, `todowrite`, `generate_image`, `generate_video` and `websearch`. It keeps `read` for images and PDFs. MCP servers are unchanged.
@@ -40,7 +40,7 @@ OCM uses the native shell for file operations and text searches. It removes `wri
 For the **full shell-first profile**, use this instead (requires Node.js and npx):
 
 ```sh
-npx github:0FL01/OCM#v0.2.1 --apply
+npx github:0FL01/OCM#v0.2.2 --apply
 ```
 
 Omit `--apply` to preview. This adds the same plugin to your global config, selects Bash, disables the built-in browser, search providers and OpenAI prompt template, and configures compaction. It backs up an existing config before changing it. You can also merge [the profile](config/shell-first.jsonc) by hand.

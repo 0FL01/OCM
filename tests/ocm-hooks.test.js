@@ -191,9 +191,10 @@ async function lifecycle(id, noteProjection) {
     emit,
     dir,
     append: (id) => rows.push(user(id)),
+    respond: (id) => rows.push({ ...assistant(id), tokens: { input: 100 } }),
     running: () => rows.push({ id: "checkpoint", type: "compaction", status: "running", summary: "" }),
-    complete: () => {
-      rows = [{ id: "checkpoint", type: "compaction", status: "completed", summary: "summary" }]
+    complete: (extra) => {
+      rows = [{ id: "checkpoint", type: "compaction", status: "completed", summary: "summary", ...extra }]
     },
     fail: () => {
       rows = rows.map((r) => (r.id === "checkpoint" ? { ...r, status: "failed" } : r))
@@ -421,6 +422,123 @@ async function until(predicate) {
   throw new Error("terminal event was not reconciled")
 }
 
+test("precomputation and the next primary may overlap in either order", async () => {
+  const h = await lifecycle("ses_background_overlap")
+  try {
+    for (const [first, second] of [["context", "compaction"], ["compaction", "context"]]) {
+      const waiting = await h.held(first)
+      const other = h.event()
+      await h.hooks[second](other)
+      waiting.release()
+      await waiting.done
+      expect(waiting.event.system).toHaveLength(1)
+      expect(waiting.event.system).toEqual(other.system)
+      expect(waiting.event.messages).toEqual(other.messages)
+    }
+  } finally {
+    await h.dispose()
+  }
+})
+
+test("a delayed held summary binds its actual prefix; a manual swap carries the next successful edit", async () => {
+  const h = await lifecycle("ses_background_swap")
+  try {
+    const summary = h.event()
+    h.respond("retained")
+    h.respond("later")
+    await h.hooks.compaction(summary)
+    expect(h.read().background.keepID).toBe("retained")
+    const path = join(h.dir, "memory.json")
+    const draft = JSON.parse(readFileSync(path, "utf8"))
+    writeFileSync(path, JSON.stringify({ ...draft, notes: "last successful edit" }))
+    await h.hooks.context(h.event())
+    h.respond("ack")
+    await h.hooks["experimental.model.resolve"]({ sessionID: summary.sessionID, kind: "compaction" })
+    h.complete({ reason: "manual", metadata: { keepID: "retained" } })
+    await h.hooks.context(h.event())
+    expect(h.read().good.notes).toBe("last successful edit")
+    expect(h.files()["archive/index.jsonl"]).toContain('"id":"accepted"')
+    expect(h.files()["archive/index.jsonl"]).not.toContain('"id":"retained"')
+  } finally {
+    await h.dispose()
+  }
+})
+
+test("a delayed background hook cannot hide the primary confirmation before automatic swap", async () => {
+  const h = await lifecycle("ses_background_delayed")
+  h.respond("retained")
+  const held = await h.held("compaction")
+  held.event.messages.pop() // the held summary stops immediately before the retained assistant
+  try {
+    const path = join(h.dir, "memory.json")
+    const draft = JSON.parse(readFileSync(path, "utf8"))
+    writeFileSync(path, JSON.stringify({ ...draft, notes: "last successful edit" }))
+    await h.hooks.context(h.event())
+    h.respond("ack")
+    const next = h.hooks["experimental.model.resolve"]({ sessionID: held.event.sessionID, kind: "primary" })
+    held.release()
+    await Promise.all([held.done, next])
+    h.complete({ reason: "auto", metadata: { keepID: "retained" } })
+    await h.hooks.context(h.event())
+    expect(h.read().good.notes).toBe("last successful edit")
+  } finally {
+    held.release()
+    await held.done
+    await h.dispose()
+  }
+})
+
+test("a background HTTP 400 cannot roll back a pending primary; a later primary 400 still can", async () => {
+  const h = await lifecycle("ses_background_retry")
+  try {
+    await h.hooks.context(h.event())
+    const summary = h.event()
+    const { sessionID } = summary
+    h.respond("retained")
+    await h.hooks.compaction(summary)
+    const path = join(h.dir, "memory.json")
+    const draft = JSON.parse(readFileSync(path, "utf8"))
+    writeFileSync(path, JSON.stringify({ ...draft, exclude: ["old", "accepted"] }))
+    await h.hooks.context(h.event())
+    const sent = h.read().pending
+    expect(sent).not.toBeNull()
+    const retry = async (kind, status) => {
+      await h.hooks["http.response"]({ sessionID, kind, response: { status } })
+      const e = { sessionID, error: { type: "provider.invalid-request", status }, decision: { retry: false } }
+      await h.hooks.retry(e)
+      return e.decision.retry
+    }
+    expect(await retry("compaction", 400)).toBe(false)
+    expect(h.read().pending).toEqual(sent)
+    expect(existsSync(join(h.dir, "archive/.primary.json"))).toBe(true)
+    expect(await retry("primary", 400)).toBe(true)
+    expect(h.read().pending).toBeNull()
+    expect(existsSync(join(h.dir, "archive/.primary.json"))).toBe(false)
+  } finally {
+    await h.dispose()
+  }
+})
+
+test("active compaction preserves guidance order and historical note roles", async () => {
+  const h = await lifecycle("ses_prefix")
+  try {
+    const event = () => ({ ...h.event(), system: [{ type: "text", text: "agent" }, { type: "text", text: "repo" }] })
+    const primary = event()
+    await h.hooks.context(primary)
+    h.running()
+    const summary = event()
+    await h.hooks.compaction(summary)
+    expect(summary.system).toEqual(primary.system)
+    expect(summary.system).toHaveLength(3)
+    expect(summary.system.at(-1).text).toContain("memory.json")
+    expect(JSON.stringify(summary.system)).not.toContain("KEEP_ACCEPTED_NOTES")
+    expect(summary.messages).toEqual(primary.messages)
+    expect(summary.messages.find((m) => m.content[0].text.includes("KEEP_ACCEPTED_NOTES")).role).toBe("user")
+  } finally {
+    await h.dispose()
+  }
+})
+
 test("native compaction event publishes archive without a later primary or idle hook", async () => {
   const h = await lifecycle("ses_compact_event")
   try {
@@ -639,15 +757,16 @@ test("step meters follow historical models across switches, not the selected mod
     },
     event: { subscribe: async function* () {} },
   })
-  const run = async (model) => {
+  const run = async (model, hook = "context") => {
     const e = { sessionID: id, model, system: [], messages }
-    await hooks.context(e)
+    await hooks[hook](e)
     return e.messages.filter((m) => m.role === "user").map((m) => m.content[0].text)
   }
   try {
     const unknown = "[OCM prev input=100000]"
     expect(await run(a)).toEqual([unknown, unknown, unknown])
     const expected = ["[OCM prev 20% 100000/500000]", "[OCM prev 50% 100000/200000]", unknown]
+    expect(await run(b, "compaction")).toEqual(expected)
     for (const model of [a, b, a]) expect(await run(model)).toEqual(expected)
     expect(calls).toBe(2)
     const meter = JSON.parse(readFileSync(join(state, "opencode", "context", id, "meter.json"), "utf8"))

@@ -2,7 +2,7 @@
 """Exercise OCM through native OpenCode 2 and a loopback Chat Completions server.
 
 python3 tests/smoke.py --opencode /path/to/opencode
-python3 tests/smoke.py --plugin github:0FL01/OCM#v0.2.1
+python3 tests/smoke.py --plugin github:0FL01/OCM#v0.2.2
 
 The default loads the checkout directly. A GitHub spec requires network access;
 only test trusted revisions, since plugins run with the user's privileges.
@@ -61,10 +61,12 @@ class Provider(BaseHTTPRequestHandler):
             return
         if all(f"OCM_DONE_{i}" in messages for i in range(3)):
             self.server.delivered.set()
-        if first:
+        last = request["messages"][-1]["content"]
+        trigger = last == "Cross compaction threshold"
+        if first or trigger or last == "Read again":
             # Only the actual native read result can introduce MARKER into history.
             delta = {"tool_calls": [{
-                "index": 0, "id": "call_fixture", "type": "function",
+                "index": 0, "id": f"call_fixture_{len(self.server.requests)}", "type": "function",
                 "function": {"name": "read", "arguments": '{"path":"fixture.txt"}'},
             }]}
         elif request["messages"][-1]["content"] == "Run parallel shells":
@@ -98,8 +100,9 @@ class Provider(BaseHTTPRequestHandler):
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
 
         send({"role": "assistant", **delta})
+        tokens = 85000 if trigger else 2000
         send({}, "tool_calls" if "tool_calls" in delta else "stop", usage={
-            "prompt_tokens": 2000, "completion_tokens": 20, "total_tokens": 2020,
+            "prompt_tokens": tokens, "completion_tokens": 20, "total_tokens": tokens + 20,
             "prompt_tokens_details": {"cached_tokens": 500},
         })
         self.wfile.write(b"data: [DONE]\n\n")
@@ -185,13 +188,23 @@ def opencode(binary, home, settings):
                 proc.kill()
 
 
+def check_prefix(primary, summary):
+    before, after = primary["messages"], summary["messages"]
+    assert primary["tools"] == summary["tools"], "changed tool definitions or ordering"
+    assert before[0]["role"] == "system" and "memory.json" in before[0]["content"]
+    assert after[:len(before)] == before, "compaction rewrote the primary request prefix"
+    assert METER in json.dumps(before) and "<template>" not in json.dumps(before)
+    prompt = after[-1]["content"]
+    assert "<template>" in prompt and "Do not continue the task or call tools" in prompt
+
+
 def exercise(post, mock, home):
     requests = mock.requests
     sid = post("session", title="OCM smoke", model={"providerID": "mock", "id": "test"})["id"]
     context = home / "state" / "opencode" / "context" / sid
     memory = context / "memory.json"
 
-    def turn(text=None, failures=(), observe=None):
+    def turn(text=None, failures=(), observe=None, expected=None):
         start = len(requests)
         mock.failures = iter(failures)
         mock.observe = observe
@@ -201,13 +214,14 @@ def exercise(post, mock, home):
             post(f"session/{sid}/prompt", text=text)
         post(f"experimental/session/{sid}/wait")
         batch = requests[start:]
-        expected = 2 if start == 0 or text == "Check restoration" else 1 + len(failures)
+        if expected is None:
+            expected = 2 if start == 0 or text == "Check restoration" else 1 + len(failures)
         assert len(batch) == expected, f"{text}: got {len(batch)} requests, expected {expected}"
         for request in batch:
             tools = {tool["function"]["name"] for tool in request["tools"]}
             assert {"shell", "read"} <= tools and not REMOVED & tools, sorted(tools)
         messages = json.dumps(batch[-1]["messages"])
-        if text is not None:
+        if text is not None and text != "Cross compaction threshold":
             assert text in messages, f"lost current user message: {text}"
         return messages
 
@@ -302,6 +316,25 @@ def exercise(post, mock, home):
     restored = turn("Restore parallel shells")
     assert all(f"OCM_DONE_{i}" in restored for i in range(3))
 
+    # Compare complete wire prefixes, not just the plugin's in-memory messages.
+    edit([], "Second epoch")
+    turn("Start new notes")
+    turn("Read again", expected=2)
+    edit([], "Second epoch" + extension)
+    before = turn("Keep both fragments")
+    assert "OCM working memory continuation" in before
+    turn()
+    check_prefix(*requests[-2:])
+    resumed = turn("Read again", expected=2)
+    assert "OCM_CHECKPOINT" in resumed and "OCM_APPEND_F3D1" in resumed
+    turn("Read again", expected=2)
+    resumed = turn("Cross compaction threshold", expected=3)
+    primary, summary, _ = requests[-3:]
+    check_prefix(primary, summary)
+    assert json.dumps(primary["messages"]).count(METER) == 2
+    assert json.dumps(summary["messages"]).count("[OCM prev ") == 3
+    assert "OCM_CHECKPOINT" in resumed and "<template>" not in resumed and MARKER not in resumed
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -336,7 +369,7 @@ def main():
                 exercise(post, mock, home)
         finally:
             mock.shutdown()
-    print(f"PASS: tools, meter, anchored append, parallel shells, exclude/restore, transient retries, rollback, manual compaction and archive ({plugin})")
+    print(f"PASS: tools, meter, anchored append, parallel shells, exclude/restore, transient retries, rollback, manual + automatic compaction prefixes and archive ({plugin})")
 
 
 if __name__ == "__main__":

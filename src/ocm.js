@@ -147,6 +147,8 @@ function validState(s, id) {
         validValue(s.pending.value) &&
         (s.pending.after === null || typeof s.pending.after === "string") &&
         typeof s.pending.model === "string")) &&
+    (s.background === undefined ||
+      (plain(s.background) && typeof s.background.keepID === "string" && typeof s.background.revision === "string")) &&
     (s.compaction === null ||
       (plain(s.compaction) && typeof s.compaction.id === "string" && validValue(s.compaction.value)))
   )
@@ -174,6 +176,7 @@ export function reconcile(s, session, rows, retryModel) {
     next.good.exclude = s.good.exclude.filter(contains)
     return { state: next, status: "history-reset" }
   }
+  if (s.background && !contains(s.background.keepID)) delete s.background
   let status = "ready"
   // Taking back an unanswered prompt commits a native revert. Losing the
   // published view does not invalidate older, still-anchored accepted memory.
@@ -607,7 +610,7 @@ function matchesProjection(p, notes, base) {
 // or user message, not an offset in the filtered request. Hiding or restoring
 // even the boundary itself must not move notes relative to surviving messages.
 const MAX_FRAGMENTS = 128
-function anchoredNotes(good, current, messages) {
+function anchoredNotes(good, current, messages, publish) {
   const { notes } = current
   if (!notes.trim()) return []
   const previous = good.projection?.mode === "anchored" ? good.projection.events : undefined
@@ -616,7 +619,7 @@ function anchoredNotes(good, current, messages) {
   if (!changed && !previous) return
   // An exclusion-only edit under a different lowering must not commit the
   // temporary full-note fallback as a permanent loss of the original anchors.
-  if (!changed && current !== good) current.projection = good.projection
+  if (publish && !changed) current.projection = good.projection
   const ends = new Map()
   let tail
   for (let i = 0; i < messages.length; i++) {
@@ -650,7 +653,7 @@ function anchoredNotes(good, current, messages) {
     events.push({ after: tail, length: notes.length })
   }
   if (!events.length) return
-  if (changed) current.projection = { mode: "anchored", events }
+  if (publish && changed) current.projection = { mode: "anchored", events }
   return events.map((e, i) => ({
     at: ends.get(e.after),
     message: noteMessage(notes.slice(events[i - 1]?.length ?? 0, e.length), i > 0),
@@ -660,26 +663,30 @@ function anchoredNotes(good, current, messages) {
 // Absence of projection metadata means stock placement (also for legacy
 // sessions and completed checkpoints). A candidate owns its own metadata:
 // only normal pending confirmation can commit an exclusion or a new snapshot.
-function projectPrimary(mode, state, current, messages, groups, meter) {
-  const good = state.good
+function projectRequest(kind, mode, good, current, messages, groups, meter) {
+  const primary = kind === "primary"
   if (mode === "anchored") {
-    const insertions = anchoredNotes(good, current, messages)
+    const insertions = anchoredNotes(good, current, messages, primary && current !== good)
     return meter(project(messages, groups, current, insertions))
   }
   const eager = () => meter(project(messages, groups, current))
   const p = good.projection
   if (!p) return eager()
-  if (mode === "eager" || mode !== p.mode || good.exclude.length) {
-    delete good.projection
-    return eager()
-  }
-  const base = meter(messages)
-  if (!matchesProjection(p, good.notes, base)) {
-    delete good.projection
+  const base = mode !== "eager" && mode === p.mode && !good.exclude.length ? meter(messages) : undefined
+  if (!base || !matchesProjection(p, good.notes, base)) {
+    // A summary may cover only a prefix or use a different model's lowering.
+    if (primary) delete good.projection
     return eager()
   }
   // Rejecting a pending exclusion must not undo an independent change in lowering.
   if (current.exclude.length) return eager()
+  if (!primary) {
+    // Never summarize superseded journal snapshots. Keep the latest at its
+    // original boundary; deferred or newly edited notes have no visible slot.
+    const at = current === good ? p.events.at(-1)?.at : undefined
+    if (current.notes.trim()) base.splice(at ?? base.length, 0, noteMessage(current.notes))
+    return base
+  }
   if (current !== good) {
     const events = []
     const notes = current.notes
@@ -713,7 +720,7 @@ export function project(messages, groups, current, insertions) {
     for (const i of groupIndices(group)) drop.add(i)
   }
   const result = []
-  // Legacy placement (also used for compaction) if there is no anchored layout.
+  // Legacy placement if there is no anchored layout.
   // Never elevate notes to system/developer instructions.
   let firstDrop = Infinity
   for (const i of drop) firstDrop = Math.min(firstDrop, i)
@@ -815,8 +822,8 @@ function reconcileArchive(dir, before, state, rows) {
     if (before?.pending && before.pending.value.revision === confirmedRevision)
       archive.accept("primary", confirmedRevision)
     else archive.discard("primary")
-    if (checkpoint) archive.accept("compaction", state.epoch)
-    else if (!state.compaction || before?.compaction?.id !== state.compaction.id)
+    if (checkpoint) archive.accept("compaction", before.compaction.keepID ?? state.epoch)
+    else if (!state.background && (!state.compaction || before?.compaction?.id !== state.compaction.id))
       archive.discard("compaction")
     // Unknown epochs and missing journals are quarantined before opening the
     // archive. Only prune rows demonstrably removed from a known branch.
@@ -1050,7 +1057,7 @@ export class ContextStore {
     this.checkpoints = new Map()
     this.active = new Map()
   }
-  load(dir, id) {
+  load(dir, id, rows) {
     const loaded = loadJournal(dir, id)
     const active = this.active.get(id)
     if (loaded.readOnly && active) loaded.state = { ...active.snapshot }
@@ -1071,6 +1078,24 @@ export class ContextStore {
       )
         state.compaction = { id: checkpoint.id, value: checkpoint.value }
     }
+    // A held summary is applied without another hook. Only the exact native
+    // keep boundary can bind its private staging slot to the new checkpoint.
+    const first = rows[0]
+    if (
+      state?.background &&
+      !state.compaction &&
+      first?.type === "compaction" &&
+      first.status === "completed" &&
+      (first.reason === "auto" || first.reason === "manual") &&
+      first.id !== state.epoch &&
+      first.metadata?.keepID === state.background.keepID
+    ) {
+      // A settled assistant may have confirmed the sent revision just before
+      // precomputation. Never promote a later, still unanswered primary.
+      const pending = state.pending?.value
+      const view = pending?.revision === state.background.revision ? pending : state.good
+      state.compaction = { ...receipt(first.id, view), keepID: state.background.keepID }
+    }
     return loaded
   }
   prepare(session, rows, event, kind) {
@@ -1078,14 +1103,22 @@ export class ContextStore {
     const dir = directory(this.root, session.id)
     const file = join(dir, "last-good.json"),
       draftPath = join(dir, "memory.json")
-    const loaded = this.load(dir, session.id)
+    const loaded = this.load(dir, session.id, rows)
     const old = loaded.state
-    const before = archiveBefore(old, session.id)
-    let { state, status } = reconcile(old, session, rows, kind === "primary" ? event.model : undefined)
-    const active = { snapshot: confirmed(state) }
-    if (old || !loaded.readOnly) this.active.set(session.id, active)
     const marker =
       kind === "compaction" && rows.findLast((r) => r.type === "compaction" && r.status === "running")
+    const background = kind === "compaction" && !marker
+    const before = archiveBefore(old, session.id)
+    // Precomputation can overlap the next primary. Reconcile a private envelope,
+    // never settle its pending edit or replace the active retry evidence.
+    let { state, status } = reconcile(
+      background && old ? { ...old } : old,
+      session,
+      rows,
+      kind === "primary" ? event.model : undefined,
+    )
+    const active = { snapshot: confirmed(state), background: !!state.background }
+    if (!background && (old || !loaded.readOnly)) this.active.set(session.id, active)
     const blocked = new Map()
     const groups = groupsFor(event.messages, rows, {
       blocked,
@@ -1096,18 +1129,45 @@ export class ContextStore {
     const limitFor =
       event.ocmLimitFor ??
       ((model) => (modelKey(model) === modelKey(event.model) ? event.ocmLimit : undefined))
-    const render = (view, base = state) =>
-      kind === "compaction"
-        ? project(event.messages, groups, view)
-        : projectPrimary(this.noteProjection, base, view, event.messages, groups, (input) =>
-            withStepMeters(input, rows, groups, limitFor),
-          )
+    const render = (view, good = state.good) =>
+      projectRequest(kind, this.noteProjection, good, view, event.messages, groups, (input) =>
+        withStepMeters(input, rows, groups, limitFor),
+      )
     const result = (messages) => ({ messages, status, dir, active: true })
+    if (background) {
+      // The next primary may already have completed by the time context()
+      // resolves. Bind to the first measured response AFTER the hook prefix.
+      const last = event.messages.findLast((m) => m.id)?.id
+      const end = last && rows.findIndex((r) => r.id === last)
+      const keep = end >= 0 && rows.find((r, i) =>
+        i > end && r.type === "assistant" && !r.error && inputTokens(r.tokens) > 0,
+      )
+      const concurrent = this.active.get(session.id)
+      if (concurrent) concurrent.background = true
+      if (
+        keep &&
+        old &&
+        !old.compaction &&
+        !loaded.readOnly &&
+        old.epoch === state.epoch &&
+        status !== "history-reset" &&
+        (!old.view?.anchor || rows.some((r) => r.id === old.view.anchor))
+      ) {
+        const held = { keepID: keep.id, revision: state.good.revision }
+        bestEffort(() =>
+          atomic(file, { ...old, background: held }, false, () => {
+            const archive = archiveSafely(() => new ColdArchive(dir))
+            stageArchive(archive, "compaction", keep.id, old.epoch, state.good, groups, rows, event.messages)
+          }),
+        )
+      }
+      return result(render(state.good))
+    }
     if (status === "retrying") {
       const view = state.pending.value
       active.snapshot.pending = state.pending
       active.sent = view.revision
-      return result(render(view, { good: view }))
+      return result(render(view, view))
     }
     const fallback = (failure) => {
       if (marker)
@@ -1155,13 +1215,12 @@ export class ContextStore {
         rejected ??= { reason: loaded.failure ?? status }
         rejected.file = preserve(dir, "memory.json")
       }
-      if (kind === "compaction") {
+      if (marker) {
         if (rejected)
           bestEffort(() => this.meter(dir, session, rows, state.good, status, { storage: { rejected } }))
-        if (marker) {
-          state.compaction = receipt(marker.id, current)
-          stageArchive(archive, "compaction", marker.id, state.epoch, current, groups, rows, event.messages)
-        }
+        delete state.background
+        state.compaction = receipt(marker.id, current)
+        stageArchive(archive, "compaction", marker.id, state.epoch, current, groups, rows, event.messages)
         atomic(file, journalText(dir, state), true)
         this.checkpoints.delete(session.id)
         return result(render(current))
@@ -1273,7 +1332,7 @@ export class ContextStore {
     }
     atomic(join(dir, "meter.json"), meter)
   }
-  finish(session, rows, terminalCompactionOnly = false) {
+  finish(session, rows, terminalCompactionOnly = false, confirm) {
     if (!sessionID(session.id)) return
     const dir = join(this.root, session.id),
       file = join(dir, "last-good.json")
@@ -1281,7 +1340,7 @@ export class ContextStore {
     try {
       if (!lstatSync(dir).isDirectory()) return
       if (session.revert) return
-      const loaded = this.load(dir, session.id)
+      const loaded = this.load(dir, session.id, rows)
       if (loaded.failure || loaded.readOnly) return
       old = loaded.state
     } catch {
@@ -1304,6 +1363,8 @@ export class ContextStore {
       return
     const before = archiveBefore(old, session.id)
     const { state, status } = reconcile(old, session, rows)
+    // A retry also resolves the model. An empty placeholder proves nothing.
+    if (confirm && (status !== "accepted" || state.good.revision !== confirm)) return
     if (status === "epoch-reset" || status === "history-reset") preserve(dir, "last-good.json")
     if (status === "epoch-reset") isolateArchive(dir)
     reconcileArchive(dir, before, state, rows)
@@ -1314,8 +1375,29 @@ export class ContextStore {
     // Keep an unconsumed edit written by the model during its final step.
     bestEffort(() => this.meter(dir, session, rows, state.good, status, { journalBytes: bytes(journal) }))
   }
-  reject(id) {
+  pendingConfirmation(id, preparing = false) {
+    const active = this.active.get(id)
+    if (preparing || active?.background) return active?.sent
+  }
+  response({ sessionID: id, kind, response }) {
+    const active = this.active.get(id)
+    if (!active?.sent || ![400, 422].includes(response.status)) return
+    if (kind === "primary") active.primaryError = response.status
+    if (kind === "compaction") active.summaryError = response.status
+  }
+  reject(id, status) {
     if (!sessionID(id)) return false
+    // retry has no request kind. In an overlap, require an unambiguous HTTP
+    // failure on this exact primary attempt, never the concurrent summary.
+    const active = this.active.get(id)
+    if (status && active?.background) {
+      if (active.summaryError === status) {
+        delete active.summaryError
+        if (active.primaryError === status) delete active.primaryError // ambiguous: decline both
+        return false
+      }
+      if (active.primaryError !== status) return false
+    }
     const dir = join(this.root, id),
       file = join(dir, "last-good.json")
     try {
@@ -1348,10 +1430,11 @@ export class ContextStore {
     try {
       if (!lstatSync(dir).isDirectory()) return
       const { state: s, failure, readOnly } = loadJournal(dir, id)
-      if (failure || readOnly || !s || (!s.view && !s.pending && !s.compaction)) return
+      if (failure || readOnly || !s || (!s.view && !s.pending && !s.compaction && !s.background)) return
       s.view = null
       s.pending = null
       s.compaction = null
+      delete s.background
       atomic(file, s)
       archiveSafely(() => {
         const archive = new ColdArchive(dir)
